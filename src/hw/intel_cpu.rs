@@ -878,11 +878,16 @@ impl IntelCpu {
         self.write_verified(Self::MSR_PKG_POWER_LIMIT, v, self.first_p_thread)
     }
 
-    pub fn read_package_energy_joules(&self) -> Result<f64> {
+    /// Package energy in joules, and the energy the 32-bit counter wraps at: 2^32 of this CPU's
+    /// own unit (262144 J at Raptor Lake's 1/16384 J), not AMD's 65536 J.
+    pub fn read_package_energy(&self) -> Result<(f64, f64)> {
         let u = self.read_or_throw(Self::MSR_RAPL_POWER_UNIT, self.first_p_thread)?;
-        let energy_unit = 1.0 / (1i32 << ((u >> 8) & 0x1F)) as f64;
+        let energy_unit = 1.0 / (1u64 << ((u >> 8) & 0x1F)) as f64;
         let e = self.read_or_throw(Self::MSR_PKG_ENERGY_STATUS, self.first_p_thread)?;
-        Ok((e & 0xFFFF_FFFF) as f64 * energy_unit)
+        Ok((
+            (e & 0xFFFF_FFFF) as f64 * energy_unit,
+            4294967296.0 * energy_unit,
+        ))
     }
 }
 

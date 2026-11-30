@@ -28,7 +28,7 @@ Install with `packaging/linux/install.sh` (the binary as `~/.local/bin/rochcpu`,
 The helper refuses everything Roch CPU has no use for, however it is asked:
 
 - **MSR writes** only to 0x8B (microcode signature), 0x150 (OC mailbox), 0x1AD (P-core turbo), 0x610 (power limits), 0x620 (ring), 0x650 (E-core turbo) and 0x38D/0x38F (the fixed counter the BCLK measurement borrows and restores).
-- **Ports** below 0x200 only at the Super I/O and EC index pairs; never 0xCF8-0xCFF (0xCF9 resets the machine).
+- **Ports** only bytes at the Super I/O configuration pairs (where a write can only select a logical device) and at the hardware monitor's page/index/data registers, in the window the helper reads from the Super I/O itself at start-up, and a dword read of the ACPI PM timer; never 0xCF8-0xCFF (0xCF9 resets the machine), the ACPI and power-management blocks the FADT points at (sleep, reset, the OC watchdog), AMD's FCH ports, or an SMBus controller's ports (which would get round the SMBus rule below). One helper runs at a time.
 - **PCI writes** only to the AMD SMN index/data pair on the host bridge.
 - **SMBus** only to DDR5 SPD hubs, PMICs and DIMM thermal sensors, and writes only to PMICs.
 - **Files** only under the firmware table directories.

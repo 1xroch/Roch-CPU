@@ -956,15 +956,26 @@ impl AmdSmu {
         (if margin < 0 { 0x10000 + margin } else { margin }) as u32 & 0xFFFF
     }
 
-    /// MP1 is preferred for the Curve Optimizer, as ZenStates does; RSMU is the fallback.
+    /// MP1 is preferred for the Curve Optimizer, as ZenStates does; RSMU is the fallback when MP1
+    /// has no such message or mailbox (Shimada Peak has no known MP1 mailbox at all) or answered
+    /// that it did not apply the margin. Not after an MP1 message that was sent and went
+    /// unanswered (no response, an SMN error part way): that one may have landed, and a second
+    /// write is not sent on a guess.
     fn send_co(&self, mp1_msg: u32, rsmu_msg: u32, arg: u32) -> SmuStatus {
-        if mp1_msg != 0 {
-            self.send_mp1(mp1_msg, &mut args(&[arg]))
-        } else if rsmu_msg != 0 {
-            self.send_rsmu(rsmu_msg, &mut args(&[arg]))
-        } else {
-            SmuStatus::NotImplemented
+        let st = self.send_mp1(mp1_msg, &mut args(&[arg]));
+        if st == SmuStatus::Ok || rsmu_msg == 0 || !Self::not_applied(st) {
+            return st;
         }
+        self.send_rsmu(rsmu_msg, &mut args(&[arg]))
+    }
+
+    /// The mailbox certainly did not act on the message: it was never sent (no message, no
+    /// mailbox, the bus lock or the mailbox never free), or the SMU answered with a refusal.
+    fn not_applied(st: SmuStatus) -> bool {
+        !matches!(
+            st,
+            SmuStatus::Ok | SmuStatus::NoResponse | SmuStatus::PciError
+        )
     }
 
     pub fn set_curve_optimizer(&self, ccd: i32, core_in_ccd: i32, margin: i32) -> Result<()> {
@@ -1171,6 +1182,12 @@ impl AmdSmu {
             s.table_version = version;
             s.table_size = Self::known_table_size(version);
         }
+        // The RSMU did not name the version (locate_table failed part way): pick the limit layout
+        // from the module's, as locate_table would have, or the table is read and no limit row
+        // ever reads it back. Every limit is still checked against it after a write.
+        if s.layout.is_none() {
+            s.layout = PmTableLayout::for_version(s.table_version);
+        }
         s.pawn = Some(Arc::new(pawn));
         Ok(format!(
             "PawnIO {} with the RyzenSMU module reads the power table",
@@ -1272,31 +1289,75 @@ impl AmdSmu {
     }
 
     /// After a limit write, checks that the table float the layout points at took the new value.
-    /// `Some(true)`: it followed. `Some(false)`: it did not, and that field is no longer read back.
-    /// `None`: nothing to check.
-    pub fn verify_layout(&self, field: &str, read: &dyn Fn() -> Option<f32>, written: f64) -> Option<bool> {
+    /// `before` is what that float read just before the write, when known. A field judged
+    /// [`LayoutCheck::Distrusted`] is no longer read back.
+    pub fn verify_layout(
+        &self,
+        field: &str,
+        read: &dyn Fn() -> Option<f32>,
+        before: Option<f32>,
+        written: f64,
+    ) -> LayoutCheck {
         {
             let s = lock(&self.state);
             if s.layout.is_none() || s.pawn.is_none() || s.untrusted.contains(field) {
-                return None;
+                return LayoutCheck::Unchecked;
             }
         }
+        let mut last = None;
         for _ in 0..3 {
             native::sleep_ms(60);
             if !self.refresh_table() {
                 continue;
             }
-            let f = read()?; // no index for this field on this layout
+            // No index for this field on this layout.
+            let Some(f) = read() else {
+                return LayoutCheck::Unchecked;
+            };
             if (f as f64 - written).abs() < 0.5 {
-                return Some(true);
+                return LayoutCheck::Followed;
             }
+            last = Some(f);
         }
         let mut s = lock(&self.state);
-        if s.table.is_none() {
-            return None;
+        let Some(after) = last.filter(|_| s.table.is_some()) else {
+            return LayoutCheck::Unchecked;
+        };
+        let verdict = LayoutCheck::judge(before, after, written);
+        if verdict == LayoutCheck::Distrusted {
+            s.untrusted.insert(field.to_string());
         }
-        s.untrusted.insert(field.to_string());
-        Some(false)
+        verdict
+    }
+}
+
+/// What the power table showed after a limit write.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LayoutCheck {
+    /// Nothing to check: no layout, no PawnIO, no table, or the field already distrusted.
+    Unchecked,
+    /// The float took the written value.
+    Followed,
+    /// The float holds another value, and the layout is still trusted: it moved, just not to
+    /// the value written (the firmware clamped it), or it stayed put when asked to go above
+    /// what it held, which is what a ceiling of the firmware's own looks like (an X3D part keeps
+    /// Tctl at its silicon maximum when 100 C is written).
+    Held(f32),
+    /// The float did not move when asked to go down from what it held, which no firmware limit
+    /// explains: the layout is wrong for this field, which is no longer read back.
+    Distrusted,
+}
+
+impl LayoutCheck {
+    fn judge(before: Option<f32>, after: f32, written: f64) -> LayoutCheck {
+        if (after as f64 - written).abs() < 0.5 {
+            return LayoutCheck::Followed;
+        }
+        match before {
+            Some(b) if (after - b).abs() >= 0.5 => LayoutCheck::Held(after),
+            Some(b) if written > b as f64 => LayoutCheck::Held(after),
+            _ => LayoutCheck::Distrusted,
+        }
     }
 }
 
@@ -1636,6 +1697,74 @@ mod tests {
     }
 
     #[test]
+    fn curve_optimizer_falls_back_to_rsmu_only_when_mp1_did_not_apply_it() {
+        // Shimada Peak has no MP1 mailbox: the RSMU message is the only route.
+        let (drv, smu) = smu_with(SmuMessageSet::SHIMADA_PEAK, Box::new(|_, _, _| OK));
+        smu.set_curve_optimizer_all(-10).unwrap();
+        smu.set_curve_optimizer(0, 2, 5).unwrap();
+        let sent: Vec<(String, u32)> = drv.sent().into_iter().map(|(m, msg, _)| (m, msg)).collect();
+        assert_eq!(
+            sent,
+            vec![("RSMU".to_string(), 0x7), ("RSMU".to_string(), 0x6)]
+        );
+
+        // MP1 refuses the message: RSMU gets the same margin.
+        let (drv, smu) = smu_with(
+            SmuMessageSet::ZEN5,
+            Box::new(|mb, _, _| if mb == "MP1" { 0xFE } else { OK }),
+        );
+        smu.set_curve_optimizer_all(-3).unwrap();
+        let sent = drv.sent();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            (sent[1].0.as_str(), sent[1].1, sent[1].2),
+            ("RSMU", 0x7, args(&[0xFFFD]))
+        );
+
+        // MP1 took it: nothing more is sent.
+        let (drv, smu) = smu_with(SmuMessageSet::ZEN5, Box::new(|_, _, _| OK));
+        smu.set_curve_optimizer_all(-3).unwrap();
+        assert_eq!(drv.sent().len(), 1);
+
+        // Both refuse: the error is reported, nothing claims success.
+        let (_drv, smu) = smu_with(SmuMessageSet::ZEN5, Box::new(|_, _, _| 0xFD));
+        assert!(smu.set_curve_optimizer_all(-3).is_err());
+        assert!(
+            !AmdSmu::not_applied(SmuStatus::NoResponse)
+                && !AmdSmu::not_applied(SmuStatus::PciError)
+        );
+    }
+
+    #[test]
+    fn a_clamped_limit_keeps_its_layout_and_a_dead_float_loses_it() {
+        // Followed.
+        assert_eq!(
+            LayoutCheck::judge(Some(95.0), 90.0, 90.0),
+            LayoutCheck::Followed
+        );
+        // An X3D part holds Tctl at 95 C when 100 is written: a ceiling, not a wrong index.
+        assert_eq!(
+            LayoutCheck::judge(Some(95.0), 95.0, 100.0),
+            LayoutCheck::Held(95.0)
+        );
+        // Moved, just not all the way (a firmware minimum).
+        assert_eq!(
+            LayoutCheck::judge(Some(162.0), 45.0, 5.0),
+            LayoutCheck::Held(45.0)
+        );
+        // Asked to go down and nothing moved: this is not the limit's float.
+        assert_eq!(
+            LayoutCheck::judge(Some(162.0), 162.0, 120.0),
+            LayoutCheck::Distrusted
+        );
+        // Nothing known from before: as it always was, distrusted.
+        assert_eq!(
+            LayoutCheck::judge(None, 33.0, 120.0),
+            LayoutCheck::Distrusted
+        );
+    }
+
+    #[test]
     fn curve_optimizer_readback_of_minus_one() {
         let (drv, smu) = smu_with(SmuMessageSet::ZEN5, Box::new(|_, _, a| {
             a[0] = 0xFFFF_FFFF;
@@ -1689,7 +1818,10 @@ mod tests {
         // No table read yet: every field is unknown and verification has nothing to check.
         assert_eq!(smu.ppt_limit(), None);
         assert!(!smu.table_readable());
-        assert_eq!(smu.verify_layout("ppt", &|| smu.ppt_limit(), 150.0), None);
+        assert_eq!(
+            smu.verify_layout("ppt", &|| smu.ppt_limit(), None, 150.0),
+            LayoutCheck::Unchecked
+        );
         assert!(!smu.refresh_table());
         assert_eq!(smu.last_table_error().as_deref(), Some("PawnIO not attached"));
     }

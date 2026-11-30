@@ -115,7 +115,7 @@ impl AmdCpu {
             Some(v) => Self::ratio_from_pstate(family, v),
             None => 0,
         };
-        let topo = Self::enumerate_cores(
+        let mut topo = Self::enumerate_cores(
             &smu,
             family,
             model,
@@ -139,7 +139,10 @@ impl AmdCpu {
             logical_count,
             threads_per_core,
             core_count,
-            cores: topo.cores,
+            cores: {
+                name_threads_as_this_os_does(&mut topo.cores, threads_per_core);
+                topo.cores
+            },
             ccd_count: topo.ccd_count,
             topology_note: topo.note,
             smu,
@@ -421,6 +424,7 @@ impl AmdCpu {
         }
 
         // Windows numbers logical processors in APIC order: core 0's threads first, then core 1's.
+        // `name_threads_as_this_os_does` puts Linux's numbers in their place.
         for (i, core) in cores.iter_mut().enumerate() {
             let first = i as i32 * threads_per_core;
             core.threads = (first..first + threads_per_core).filter(|&t| t < logical_count && t < 64).collect();
@@ -466,11 +470,12 @@ impl AmdCpu {
         }
     }
 
-    pub fn read_package_energy_joules(&self) -> Result<f64> {
+    /// Package energy in joules, and the energy the 32-bit counter wraps at (2^32 energy units).
+    pub fn read_package_energy(&self) -> Result<(f64, f64)> {
         let Some(u) = self.drv.read_msr(Self::MSR_RAPL_POWER_UNIT, 0) else { bail!("RDMSR 0xC0010299 failed.") };
-        let unit = 1.0 / (1i32 << ((u >> 8) & 0x1F) as i32) as f64;
+        let unit = 1.0 / (1u64 << ((u >> 8) & 0x1F)) as f64;
         let Some(e) = self.drv.read_msr(Self::MSR_PKG_ENERGY_STATUS, 0) else { bail!("RDMSR 0xC001029B failed.") };
-        Ok((e & 0xFFFF_FFFF) as f64 * unit)
+        Ok(((e & 0xFFFF_FFFF) as f64 * unit, 4294967296.0 * unit))
     }
 
     // ------------------------------------------------------------------ SMN readings
@@ -524,6 +529,70 @@ impl AmdCpu {
         let vid2 = v >> 24;
         if vid2 == 0 { None } else { Some(round_digits(1.55 - vid2 as f64 * 0.00625, 3)) }
     }
+}
+
+/// Windows numbers logical processors in APIC order, which `enumerate_cores` assumes. Linux
+/// numbers every core's first thread before any SMT sibling (cpu0 and cpu8 share a core on an
+/// 8-core part) and lists only the CPUs that are online, so there each core's threads are found
+/// by APIC ID: the n-th physical core in APIC order, with whichever of its threads are online.
+/// Taking Linux's numbers as positions read half the cores twice and never the others, and with
+/// SMT switched off at run time put core 1 on cpu2 and left the top half reading nothing. A core
+/// with every thread offline still shifts the ones after it, but each online CPU is then still
+/// read for some core, so the package's highest clock stays right.
+fn name_threads_as_this_os_does(cores: &mut [AmdCore], threads_per_core: i32) {
+    #[cfg(target_os = "linux")]
+    if let Some(groups) = std::fs::read_to_string("/proc/cpuinfo")
+        .ok()
+        .and_then(|t| threads_by_core(&t, threads_per_core))
+    {
+        for (i, core) in cores.iter_mut().enumerate() {
+            core.threads = groups.get(i).cloned().unwrap_or_default();
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (cores, threads_per_core);
+}
+
+/// The online CPUs of each physical core, cores in APIC order, from /proc/cpuinfo's
+/// `processor` and `apicid` lines: a core is the APIC ID without its thread bits. `None`
+/// without any.
+#[cfg(any(target_os = "linux", test))]
+fn threads_by_core(cpuinfo: &str, threads_per_core: i32) -> Option<Vec<Vec<i32>>> {
+    let thread_bits = (threads_per_core.max(1) as u32)
+        .next_power_of_two()
+        .trailing_zeros();
+    let mut cores: std::collections::BTreeMap<u32, Vec<(u32, i32)>> =
+        std::collections::BTreeMap::new();
+    let mut processor = None;
+    for line in cpuinfo.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        match key.trim() {
+            "processor" => processor = value.trim().parse::<i32>().ok(),
+            "apicid" => {
+                if let (Some(cpu), Ok(apic)) = (processor.take(), value.trim().parse::<u32>()) {
+                    cores
+                        .entry(apic >> thread_bits)
+                        .or_default()
+                        .push((apic, cpu));
+                }
+            }
+            _ => {}
+        }
+    }
+    if cores.is_empty() {
+        return None;
+    }
+    Some(
+        cores
+            .into_values()
+            .map(|mut threads| {
+                threads.sort_unstable();
+                threads.into_iter().map(|(_, cpu)| cpu).collect()
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -646,5 +715,33 @@ mod tests {
         assert_eq!(t.ccd_count, 1);
         assert_eq!(t.cores.len(), 6);
         assert_eq!(t.cores[5].threads, vec![10, 11]);
+    }
+
+    /// /proc/cpuinfo for the given (cpu, APIC ID) pairs.
+    fn cpuinfo(cpus: impl Iterator<Item = (i32, u32)>) -> String {
+        cpus.map(|(p, apic)| {
+            format!("processor\t: {p}\nvendor_id\t: AuthenticAMD\napicid\t\t: {apic}\ninitial apicid\t: {apic}\n\n")
+        })
+        .collect()
+    }
+
+    #[test]
+    fn linux_cpus_are_found_by_apic_id() {
+        // Linux on an 8-core, 16-thread part: cpu N and cpu N+8 are the two threads of core N.
+        let all = cpuinfo((0..16).map(|p| (p, ((p % 8) * 2 + p / 8) as u32)));
+        let cores = threads_by_core(&all, 2).unwrap();
+        assert_eq!(cores.len(), 8);
+        assert_eq!(cores[0], vec![0, 8]);
+        assert_eq!(cores[3], vec![3, 11]);
+        // SMT switched off at run time: cpu8-15 are gone from the list, and core 1 is still cpu1.
+        let smt_off = cpuinfo((0..8).map(|p| (p, (p * 2) as u32)));
+        let cores = threads_by_core(&smt_off, 2).unwrap();
+        assert_eq!(cores, (0..8).map(|p| vec![p]).collect::<Vec<_>>());
+        // Two six-core CCDs: APIC IDs 0-11 and 16-27, the gap between them closed.
+        let ccds = cpuinfo((0..24).map(|p| (p, (if p < 12 { p } else { p + 4 }) as u32)));
+        let cores = threads_by_core(&ccds, 2).unwrap();
+        assert_eq!(cores.len(), 12);
+        assert_eq!(cores[6], vec![12, 13]);
+        assert_eq!(threads_by_core("no cpus here", 2), None);
     }
 }

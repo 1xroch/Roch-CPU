@@ -21,8 +21,8 @@ use crate::hw::intel_cpu::IntelCpu;
 use crate::hw::native::{self, app_dir};
 use crate::hw::oc_mailbox::{OcMailbox, VfDomainSettings};
 use crate::hw::smbus_i801::SmbusI801;
-use crate::hw::super_io::SuperIo;
-use crate::model::hardware_model::HardwareModel;
+use crate::hw::super_io::{NamedMutex, SuperIo};
+use crate::model::hardware_model::{HardwareModel, energy_delta};
 
 /// `println!` that never panics. Rust's `println!` panics when stdout is a pipe whose reader has
 /// gone (`roch-cpu --bclk-set 101 | Select-Object -First 3`), and several switches print between a
@@ -130,14 +130,19 @@ fn p_core_count(cpu: &IntelCpu) -> usize {
     cpu.logical_cpus().iter().filter(|c| c.is_p_core).count().max(1)
 }
 
-pub fn run(args: &[String]) -> i32 {
-    let a0 = args[0].as_str();
-    // Reports go beside the program on Windows (the release is a portable folder); on Linux the
-    // program usually sits somewhere read-only, so they go to the current directory.
+/// Where reports go: beside the program on Windows (the release is a portable folder); on Linux
+/// the program usually sits somewhere read-only (or root's, under sudo), so the current directory.
+fn report_dir() -> PathBuf {
     #[cfg(windows)]
     let dir = app_dir();
     #[cfg(not(windows))]
     let dir = std::env::current_dir().unwrap_or_else(|_| app_dir());
+    dir
+}
+
+pub fn run(args: &[String]) -> i32 {
+    let a0 = args[0].as_str();
+    let dir = report_dir();
 
     if matches!(a0, "--help" | "-h" | "/?") {
         return help();
@@ -305,6 +310,18 @@ pub fn run(args: &[String]) -> i32 {
             out!("no driver");
             return 1;
         };
+        // The configuration pair is shared with every other monitor (and on Linux with a kernel
+        // hwmon driver, which the lock then refuses): an unlock sequence interleaved with theirs
+        // leaves the chip in the wrong logical device for both.
+        let isa = match NamedMutex::create(Some(r"Global\Access_ISABUS.HTP.Method")) {
+            Ok(m) if m.wait(300) => m,
+            _ => {
+                out!(
+                    "The Super I/O is busy (another monitor or a kernel driver holds it); nothing read."
+                );
+                return 1;
+            }
+        };
         let r: anyhow::Result<()> = (|| {
             for port in [0x2Eu16, 0x4E] {
                 let val = port + 1;
@@ -341,6 +358,7 @@ pub fn run(args: &[String]) -> i32 {
             }
             Ok(())
         })();
+        let _ = isa.release();
         if let Err(e) = r {
             out!("{e}");
             return 1;
@@ -598,6 +616,16 @@ fn vcore_test(report_path: &Path) -> i32 {
         return 1;
     };
     let mb = cpu.mailbox();
+    // Read before anything is written, so that whatever stops the test below, the domain goes
+    // back to this: a failed measurement used to return with a test value still in place.
+    let s0 = match mb.read_domain(OcMailbox::DOMAIN_CORE) {
+        Ok(s) => s,
+        Err(e) => {
+            w!("ERROR: {e}");
+            write_file(report_path, &sb);
+            return 1;
+        }
+    };
     let load = Load::start(p_core_count(&cpu));
 
     let r: anyhow::Result<()> = (|| {
@@ -614,7 +642,6 @@ fn vcore_test(report_path: &Path) -> i32 {
             Ok((vid_sum / c as f64, vc_sum / c as f64))
         };
 
-        let s0 = mb.read_domain(OcMailbox::DOMAIN_CORE)?;
         let m0 = measure()?;
         w!("Baseline     : mailbox {s0}");
         w!("               VID {:.3} V, real Vcore {:.3} V", m0.0, m0.1);
@@ -679,9 +706,27 @@ fn vcore_test(report_path: &Path) -> i32 {
     if let Err(e) = r {
         w!("ERROR: {e}");
     }
+    if let Some(problem) = put_domain_back(mb, OcMailbox::DOMAIN_CORE, &s0) {
+        w!("{problem}");
+    }
     load.stop();
     write_file(report_path, &sb);
     0
+}
+
+/// Writes a mailbox domain back to what it was found at, when it is not there now. `None` when
+/// nothing had to be done; otherwise what happened, for the report.
+fn put_domain_back(mb: &OcMailbox, domain: i32, found: &VfDomainSettings) -> Option<String> {
+    let now = mb.read_domain(domain).ok().map(|d| OcMailbox::encode(&d));
+    if now == Some(OcMailbox::encode(found)) {
+        return None;
+    }
+    Some(match mb.write_domain(domain, found) {
+        Ok(()) => format!("Restored domain {domain} to {found} after the test stopped part way."),
+        Err(e) => format!(
+            "RESTORE FAILED: domain {domain} still differs from {found}: {e}. A reboot clears it."
+        ),
+    })
 }
 
 /// Read-only scan of the PCH SMBus for PMBus voltage regulators (VRM controllers).
@@ -792,9 +837,15 @@ fn voltage_test(report_path: &Path) -> i32 {
         })
     };
 
+    // What the test changes, as found, so it all goes back whatever stops it part way: an error
+    // from any read used to return straight past the restores below it.
+    let mut found_dom0: Option<VfDomainSettings> = None;
+    let mut found_dom2: Option<VfDomainSettings> = None;
+    let mut found_ring: Option<(i32, i32)> = None;
     let r: anyhow::Result<()> = (|| {
         let mb = cpu.mailbox();
         let s0 = mb.read_domain(0)?;
+        found_dom0 = Some(s0.clone());
         let base0 = sample()?;
         w(format!("Baseline: dom0 {s0}; loaded VID {:.3} V at x{}, ring x{}", base0.0, base0.1, base0.2));
 
@@ -850,7 +901,9 @@ fn voltage_test(report_path: &Path) -> i32 {
 
         // 4. Ring: MSR 0x620 max ratio -1
         let (rmax, rmin) = cpu.read_ring_ratio()?;
+        found_ring = Some((rmax, rmin));
         let d2 = mb.read_domain(2)?;
+        found_dom2 = Some(d2.clone());
         w(format!("Ring baseline: 0x620 max {rmax} min {rmin}; mailbox dom2 {d2}; loaded ring x{}", base0.2));
         cpu.write_ring_ratio(rmax - 1, None)?;
         native::sleep_ms(300);
@@ -860,20 +913,33 @@ fn voltage_test(report_path: &Path) -> i32 {
         cpu.write_ring_ratio(rmax, Some(rmin))?;
         native::sleep_ms(200);
 
-        // 5. Ring: mailbox domain 2 ratio -1
-        let d2n = vf(d2.max_ratio - 1, d2.override_mode, d2.target_volts, d2.offset_volts);
-        mb.write_domain(2, &d2n)?;
-        native::sleep_ms(300);
-        let d2rb = mb.read_domain(2)?;
-        let r2 = sample()?;
-        let ring_now = cpu.read_ring_ratio()?;
-        w(format!(
-            "mailbox dom2 ratio={}: readback {d2rb}; 0x620 now ({}, {}); loaded ring x{}",
-            d2.max_ratio - 1,
-            ring_now.0,
-            ring_now.1,
-            r2.2
-        ));
+        // 5. Ring: mailbox domain 2 ratio -1. A domain that reports no ratio (0) has none to step
+        // down from: 0 - 1 went out as 0xFF, a x255 ring request.
+        if d2.max_ratio <= 4 {
+            w(format!(
+                "mailbox dom2 reports ratio {}: no step down to test, skipped",
+                d2.max_ratio
+            ));
+        } else {
+            let d2n = vf(
+                d2.max_ratio - 1,
+                d2.override_mode,
+                d2.target_volts,
+                d2.offset_volts,
+            );
+            mb.write_domain(2, &d2n)?;
+            native::sleep_ms(300);
+            let d2rb = mb.read_domain(2)?;
+            let r2 = sample()?;
+            let ring_now = cpu.read_ring_ratio()?;
+            w(format!(
+                "mailbox dom2 ratio={}: readback {d2rb}; 0x620 now ({}, {}); loaded ring x{}",
+                d2.max_ratio - 1,
+                ring_now.0,
+                ring_now.1,
+                r2.2
+            ));
+        }
         mb.write_domain(2, &d2)?;
         cpu.write_ring_ratio(rmax, Some(rmin))?;
         native::sleep_ms(200);
@@ -899,16 +965,12 @@ fn voltage_test(report_path: &Path) -> i32 {
         let power_under_load = |seconds: u64| -> anyhow::Result<f64> {
             let load = Load::start(p_core_count(&cpu));
             native::sleep_ms(700); // settle
-            let e0 = cpu.read_package_energy_joules()?;
+            let (e0, wrap) = cpu.read_package_energy()?;
             let sw = Instant::now();
             native::sleep_ms(seconds * 1000);
-            let e1 = cpu.read_package_energy_joules()?;
+            let (e1, _) = cpu.read_package_energy()?;
             load.stop();
-            let mut de = e1 - e0;
-            if de < 0.0 {
-                de += 65536.0;
-            }
-            Ok(de / sw.elapsed().as_secs_f64())
+            Ok(energy_delta(e0, e1, wrap) / sw.elapsed().as_secs_f64())
         };
         let _ = power_under_load(1)?; // warm-up, discarded
         // Interleaved A/B with the load running continuously: removes the drift seen in single phases.
@@ -919,14 +981,11 @@ fn voltage_test(report_path: &Path) -> i32 {
             let phase = |s: &VfDomainSettings| -> anyhow::Result<f64> {
                 mb.write_domain(0, s)?;
                 native::sleep_ms(300);
-                let e0 = cpu.read_package_energy_joules()?;
+                let (e0, wrap) = cpu.read_package_energy()?;
                 let sw = Instant::now();
                 native::sleep_ms(1200);
-                let mut de = cpu.read_package_energy_joules()? - e0;
-                if de < 0.0 {
-                    de += 65536.0;
-                }
-                Ok(de / sw.elapsed().as_secs_f64())
+                let (e1, _) = cpu.read_package_energy()?;
+                Ok(energy_delta(e0, e1, wrap) / sw.elapsed().as_secs_f64())
             };
             let (mut base_p, mut up_p) = (Vec::new(), Vec::new());
             let phases: anyhow::Result<()> = (|| {
@@ -964,6 +1023,24 @@ fn voltage_test(report_path: &Path) -> i32 {
     })();
     if let Err(e) = r {
         w(format!("ERROR: {e:?}"));
+    }
+    let mb = cpu.mailbox();
+    for (domain, found) in [(0, &found_dom0), (2, &found_dom2)] {
+        if let Some(problem) = found.as_ref().and_then(|f| put_domain_back(mb, domain, f)) {
+            w(problem);
+        }
+    }
+    if let Some((rmax, rmin)) = found_ring
+        && cpu.read_ring_ratio().ok() != Some((rmax, rmin))
+    {
+        match cpu.write_ring_ratio(rmax, Some(rmin)) {
+            Ok(()) => w(format!(
+                "Restored ring ratio to ({rmax}, {rmin}) after the test stopped part way."
+            )),
+            Err(e) => w(format!(
+                "RESTORE FAILED: ring ratio still differs from ({rmax}, {rmin}): {e}. A reboot clears it."
+            )),
+        }
     }
     write_file(report_path, &native::lock(&sb));
     0
@@ -1014,7 +1091,10 @@ fn smu_command(a: &[String]) -> i32 {
         margs.iter().map(|x| format!("0x{x:08X}")).collect::<Vec<_>>().join(" ")
     );
     out!("{line}");
-    append_file(&app_dir().join("smu.txt"), &format!("[{}] {line}\r\n", chrono::Local::now().format("%H:%M:%S")));
+    append_file(
+        &report_dir().join("smu.txt"),
+        &format!("[{}] {line}\r\n", chrono::Local::now().format("%H:%M:%S")),
+    );
     if st == SmuStatus::Ok { 0 } else { 2 }
 }
 
@@ -1050,7 +1130,7 @@ fn smn_dump(start: &str, count: i32) -> i32 {
         sb.push_str(&line);
         sb.push_str("\r\n");
     }
-    append_file(&app_dir().join("smn.txt"), &sb);
+    append_file(&report_dir().join("smn.txt"), &sb);
     0
 }
 
@@ -1087,7 +1167,7 @@ fn apply_settings(pairs: &[String]) -> i32 {
             break;
         }
     }
-    append_file(&app_dir().join("apply.txt"), &native::lock(&sb));
+    append_file(&report_dir().join("apply.txt"), &native::lock(&sb));
     rc
 }
 
@@ -1434,7 +1514,8 @@ Buses and sensors
 AMD
   --apply <row> <value> [<row> <value> ...]
                         apply rows through the same path the window uses, in order,
-                        in one process (0 restores the value found at start-up).
+                        in one process (0 restores the value found at start-up, except
+                        where 0 is a value of its own: an offset, a Curve Optimizer count).
   --smu <rsmu|mp1|hsmp> <0xMSG> [args]   send one raw mailbox message. Research only:
                         it goes straight to the firmware with no checking.
   --pm-dump [file]      the SMU power table (needs PawnIO).
@@ -1715,9 +1796,9 @@ fn probe_body(hw: &HardwareModel, w: &dyn Fn(&str)) -> anyhow::Result<()> {
             opt_fmt(d.read_vdd(), 3),
             opt_fmt(d.read_vddq(), 3),
             opt_fmt(d.read_vpp(), 3),
-            opt(pv),
-            opt(pq),
-            opt(pp)
+            opt_fmt(pv, 0),
+            opt_fmt(pq, 0),
+            opt_fmt(pp, 0)
         ));
         if d.has_pmic() {
             w(&format!("  calibration: {}", d.calibration_note()));

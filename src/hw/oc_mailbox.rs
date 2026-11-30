@@ -32,15 +32,20 @@ impl fmt::Display for VfDomainSettings {
     }
 }
 
+/// Serialises whole transactions (and read-modify-write sequences), across every instance: MSR
+/// 0x150 on any core reaches the same mailbox in the package, and the per-core ceilings make an
+/// instance per core. With a lock each, the per-core dialog's writes and the window's periodic
+/// domain reads interleaved, so one transaction could take the other's answer, and a
+/// read-modify-write then put it back into the wrong domain. The C# lock is re-entrant; here
+/// the public methods take it once and call the `*_locked` helpers.
+static TRANSACTION: Mutex<()> = Mutex::new(());
+
 /// Intel overclocking mailbox (MSR 0x150). Used for per-domain voltage offsets
 /// and static overrides. Works through the CPU FIVR/SVID path, so it does
 /// not depend on the motherboard VRM controller.
 pub struct OcMailbox {
     drv: Arc<dyn KernelDriver>,
     cpu: i32,
-    /// Serialises whole transactions (and read-modify-write sequences). The C# lock is
-    /// re-entrant; here the public methods take it once and call the `*_locked` helpers.
-    lock: Mutex<()>,
 }
 
 impl OcMailbox {
@@ -78,12 +83,12 @@ impl OcMailbox {
     pub const DOMAIN_ECORE: i32 = 5;
 
     pub fn new(drv: Arc<dyn KernelDriver>, cpu: i32) -> Self {
-        Self { drv, cpu, lock: Mutex::new(()) }
+        Self { drv, cpu }
     }
 
     /// Executes one mailbox transaction. Returns the response code (0 = OK) and the data dword.
     pub fn execute(&self, command: u8, param1: u8, param2: u8, data: u32) -> Result<(u8, u32)> {
-        let _g = lock(&self.lock);
+        let _g = lock(&TRANSACTION);
         self.execute_locked(command, param1, param2, data)
     }
 
@@ -156,7 +161,7 @@ impl OcMailbox {
     }
 
     pub fn read_domain(&self, domain: i32) -> Result<VfDomainSettings> {
-        let _g = lock(&self.lock);
+        let _g = lock(&TRANSACTION);
         self.read_domain_locked(domain)
     }
 
@@ -190,7 +195,7 @@ impl OcMailbox {
     }
 
     pub fn write_domain(&self, domain: i32, s: &VfDomainSettings) -> Result<()> {
-        let _g = lock(&self.lock);
+        let _g = lock(&TRANSACTION);
         self.write_domain_locked(domain, s)
     }
 
@@ -254,7 +259,7 @@ impl OcMailbox {
     /// So in override mode a nonzero offset is refused (change the target instead), and 0 only
     /// clears an offset while leaving the override target alone.
     pub fn set_offset(&self, domain: i32, offset_volts: f64) -> Result<()> {
-        let _g = lock(&self.lock);
+        let _g = lock(&TRANSACTION);
         let mut s = self.read_domain_locked(domain)?;
         if s.override_mode {
             if offset_volts != 0.0 {
@@ -275,7 +280,7 @@ impl OcMailbox {
 
     /// Sets a static override voltage (volts). 0 restores adaptive mode.
     pub fn set_override(&self, domain: i32, volts: f64) -> Result<()> {
-        let _g = lock(&self.lock);
+        let _g = lock(&TRANSACTION);
         let mut s = self.read_domain_locked(domain)?;
         if volts <= 0.0 {
             s.override_mode = false;
@@ -403,6 +408,27 @@ mod tests {
         mb.set_offset(4, 0.0).unwrap();
         let after = mb.read_domain(4).unwrap();
         assert!(after.override_mode && (after.target_volts - 1.189).abs() < 1.0 / 1024.0, "restoring 0 dropped the override");
+    }
+
+    #[test]
+    fn two_instances_never_interleave_on_the_one_mailbox() {
+        // One mailbox behind every core's MSR 0x150, as on the CPU: a transaction that takes
+        // the other instance's answer reads domain 4's word as domain 0's.
+        let d = FakeDriver::new();
+        let (core, sa) = (OcMailbox::new(d.clone(), 0), OcMailbox::new(d.clone(), 1));
+        core.set_override(0, 1.25).unwrap();
+        sa.set_override(4, 1.10).unwrap();
+        let (want_core, want_sa) = (core.read_domain(0).unwrap(), sa.read_domain(4).unwrap());
+        assert_ne!(want_core, want_sa);
+        std::thread::scope(|s| {
+            let a =
+                s.spawn(|| (0..3000).all(|_| core.read_domain(0).is_ok_and(|v| v == want_core)));
+            let b = s.spawn(|| (0..3000).all(|_| sa.read_domain(4).is_ok_and(|v| v == want_sa)));
+            assert!(
+                a.join().unwrap() && b.join().unwrap(),
+                "a transaction read the other instance's answer"
+            );
+        });
     }
 
     #[test]

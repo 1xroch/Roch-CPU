@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 use super::super::KernelDriver;
 use super::super::bclk_meter::BclkMeter;
-use super::direct::Direct;
+use super::direct::{self, Direct};
 use super::protocol::{self, Request};
 
 /// Serves the parent until it goes away; the process's exit code. Stdout is the protocol, so
@@ -19,14 +19,15 @@ pub fn serve() -> i32 {
     let mut input = stdin.lock();
     let mut output = stdout.lock();
 
-    let opened = Direct::open();
+    // One helper at a time, held until this returns: see `direct::claim_single_helper`.
+    let opened = direct::claim_single_helper().and_then(|only| Direct::open().map(|d| (d, only)));
     let hello = (|| -> io::Result<()> {
         output.write_all(protocol::HELLO)?;
         output.write_all(&protocol::VERSION.to_le_bytes())?;
         protocol::write_response(&mut output, opened.as_ref().map(|_| Vec::new()).map_err(|e| e.to_string()))
     })();
-    let direct = match (hello, opened) {
-        (Ok(()), Ok(direct)) => Arc::new(direct),
+    let (direct, _only) = match (hello, opened) {
+        (Ok(()), Ok((direct, only))) => (Arc::new(direct), only),
         _ => return 1,
     };
     let meter: OnceLock<BclkMeter> = OnceLock::new();

@@ -16,7 +16,8 @@
 //! (see `direct`'s allowlists): change CPU ratios, voltages and power limits, and the DIMM rails.
 
 use std::ffi::CStr;
-use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 
 use super::HELPER_ARG;
@@ -45,36 +46,56 @@ pub fn helper_program() -> std::io::Result<PathBuf> {
     })
 }
 
-/// Root-owned and writable by nobody else: the file, and every folder above it, since whoever can
-/// write a folder can swap the file inside it.
-fn root_protected(path: &Path) -> bool {
-    let safe = |meta: &std::fs::Metadata| meta.uid() == 0 && meta.mode() & 0o022 == 0;
-    match std::fs::metadata(path) {
-        Ok(meta) if meta.is_file() && safe(&meta) => {}
-        _ => return false,
-    }
-    path.ancestors()
-        .skip(1)
-        .all(|folder| folder.as_os_str().is_empty() || std::fs::metadata(folder).is_ok_and(|meta| safe(&meta)))
+fn owned_by_root_alone(meta: &std::fs::Metadata) -> bool {
+    meta.uid() == 0 && meta.mode() & 0o022 == 0
 }
 
-/// The copy is root-owned, writable by nobody else, and byte for byte the running program.
+/// Every folder above `path` is root-owned and writable by nobody else, since whoever can write a
+/// folder can swap the file inside it. (Debian's `/usr/local/bin` can be writable by group staff.)
+fn folders_protected(path: &Path) -> bool {
+    path.ancestors().skip(1).all(|folder| {
+        folder.as_os_str().is_empty()
+            || std::fs::metadata(folder).is_ok_and(|meta| owned_by_root_alone(&meta))
+    })
+}
+
+/// Root-owned and writable by nobody else: the file, and every folder above it.
+fn root_protected(path: &Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() && owned_by_root_alone(&meta) => folders_protected(path),
+        _ => false,
+    }
+}
+
+/// The same file on disk, however it was named.
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+/// This program is the copy an earlier setup made at [`INSTALLED`].
+fn is_installed_copy(exe: &Path) -> bool {
+    same_file(exe, Path::new(INSTALLED))
+}
+
+/// The copy is root-owned, writable by nobody else (its folders included), and byte for byte the
+/// running program.
 fn installed_matches(exe: &Path) -> bool {
     let installed = Path::new(INSTALLED);
-    let Ok(meta) = std::fs::metadata(installed) else {
-        return false;
-    };
-    if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+    if !root_protected(installed) {
         return false;
     }
-    if exe == installed {
+    if is_installed_copy(exe) {
         return true;
     }
-    let Ok(own) = std::fs::metadata(exe) else {
-        return false;
-    };
-    own.len() == meta.len()
-        && matches!((std::fs::read(exe), std::fs::read(installed)), (Ok(a), Ok(b)) if a == b)
+    match (std::fs::metadata(exe), std::fs::metadata(installed)) {
+        (Ok(own), Ok(copy)) if own.len() == copy.len() => {
+            matches!((std::fs::read(exe), std::fs::read(installed)), (Ok(a), Ok(b)) if a == b)
+        }
+        _ => false,
+    }
 }
 
 pub fn run(arguments: &[String]) -> i32 {
@@ -119,6 +140,10 @@ fn invoking_user() -> Option<String> {
         return Some(name);
     }
     let uid: u32 = std::env::var("PKEXEC_UID").ok()?.parse().ok()?;
+    // Root asking for itself would get a rule for root, which needs none.
+    if uid == 0 {
+        return None;
+    }
     // SAFETY: getpwuid returns static storage or null; the name is copied out before anything
     // else here could call it again.
     unsafe {
@@ -163,6 +188,9 @@ fn rule_text(user: &str, program: &str) -> String {
 fn show() -> i32 {
     println!("Setup would:");
     match std::env::current_exe() {
+        Ok(exe) if is_installed_copy(&exe) => println!(
+            "  name {INSTALLED}, the copy an earlier setup made, which is this program (run setup as /usr/bin/rochcpu to name a package's program instead)"
+        ),
         Ok(exe) if root_protected(&exe) => println!(
             "  leave this program where it is: {} is root-owned, so the rule can name it",
             exe.display()
@@ -187,14 +215,22 @@ fn install() -> i32 {
         return 1;
     };
     match install_files(&user) {
-        Ok((program, copied)) => {
+        Ok((program, named)) => {
             println!("Wrote {RULE_FILE}. Roch CPU will no longer ask {user} for a password.");
-            if copied {
-                println!(
+            match named {
+                Named::NewCopy => println!(
                     "It names the copy at {program}: run setup again after updating Roch CPU."
-                );
-            } else {
-                println!("It names {program}, so an update installed in its place keeps working.");
+                ),
+                Named::ExistingCopy => println!(
+                    "It names the copy at {program}, which is what ran this setup. If Roch CPU is now \
+                     installed from a package, run `sudo /usr/bin/rochcpu setup` instead: that names the \
+                     package's program and removes this copy."
+                ),
+                Named::Package => {
+                    println!(
+                        "It names {program}, so an update installed in its place keeps working."
+                    )
+                }
             }
             println!("`sudo rochcpu setup --undo` removes it.");
             0
@@ -207,10 +243,20 @@ fn install() -> i32 {
 }
 
 /// Writes `bytes` to `target` through a temporary name in the same folder, root-owned with
-/// `mode`, so what is there is always whole.
-fn put(target: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+/// `mode`, so what is there is always whole. With `program`, refused in a folder anyone but
+/// root can write: there the program could be swapped once written, and the rule naming it would
+/// hand out root. The rule itself is not held to that: whoever can write the rules folder is
+/// root's equal already, and polkit's own packaging (Fedora, openSUSE) makes it polkitd's, 0700,
+/// which the check refused, so setup could not write the rule there at all.
+fn put(target: &Path, bytes: &[u8], mode: u32, program: bool) -> Result<(), String> {
     let folder = target.parent().ok_or("no folder")?;
     std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    if program && !folders_protected(target) {
+        return Err(format!(
+            "{} or a folder above it can be written by someone other than root, so a file there could be replaced",
+            folder.display()
+        ));
+    }
     let name = target
         .file_name()
         .and_then(|n| n.to_str())
@@ -218,10 +264,20 @@ fn put(target: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
     let temporary = folder.join(format!(".{name}.new"));
     let _ = std::fs::remove_file(&temporary);
     let result = (|| {
-        std::fs::write(&temporary, bytes).map_err(|e| format!("{}: {e}", temporary.display()))?;
-        chown(&temporary, Some(0), Some(0)).map_err(|e| format!("chown: {e}"))?;
-        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(mode))
+        // create_new: never through whatever is already at that name, a link included.
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+            .map_err(|e| format!("{}: {e}", temporary.display()))?;
+        file.write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| format!("{}: {e}", temporary.display()))?;
+        fchown(&file, Some(0), Some(0)).map_err(|e| format!("chown: {e}"))?;
+        file.set_permissions(std::fs::Permissions::from_mode(mode))
             .map_err(|e| format!("chmod: {e}"))?;
+        drop(file);
         std::fs::rename(&temporary, target).map_err(|e| format!("{}: {e}", target.display()))
     })();
     if result.is_err() {
@@ -230,23 +286,50 @@ fn put(target: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
     result
 }
 
-/// The program the rule names, and whether it had to be copied there.
-fn install_files(user: &str) -> Result<(String, bool), String> {
+/// What the rule ends up naming.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Named {
+    /// A program a package installed, root's already.
+    Package,
+    /// The copy just made at [`INSTALLED`].
+    NewCopy,
+    /// The copy an earlier setup made, which is the program running this one.
+    ExistingCopy,
+}
+
+/// The program the rule names, and how it came to be that one.
+fn install_files(user: &str) -> Result<(String, Named), String> {
     let exe = std::env::current_exe().map_err(|e| format!("could not find this program: {e}"))?;
-    let (program, copied) = if root_protected(&exe) {
+    let (program, named) = if is_installed_copy(&exe) {
+        // Started from the copy an earlier setup made: sudo's own PATH lists /usr/local/bin
+        // before /usr/bin, so after a package install `sudo rochcpu setup` finds the copy. It is
+        // the program the rule is about to name, so it must not go as a stale copy the way the
+        // package case below removes one; that left a rule naming a file that no longer existed.
+        if !root_protected(&exe) {
+            return Err(format!(
+                "{INSTALLED} is not root's alone; run setup from the program you installed"
+            ));
+        }
+        (INSTALLED.to_string(), Named::ExistingCopy)
+    } else if root_protected(&exe) {
         // A package's copy: a stale one setup made earlier would only confuse, so it goes.
         let _ = std::fs::remove_file(INSTALLED);
-        (exe.display().to_string(), false)
+        (exe.display().to_string(), Named::Package)
     } else {
         let bytes = std::fs::read(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
-        put(Path::new(INSTALLED), &bytes, 0o755)?;
-        (INSTALLED.to_string(), true)
+        put(Path::new(INSTALLED), &bytes, 0o755, true)?;
+        (INSTALLED.to_string(), Named::NewCopy)
     };
     if !plain_path(&program) {
         return Err(format!("{program} cannot be named in a polkit rule"));
     }
-    put(Path::new(RULE_FILE), rule_text(user, &program).as_bytes(), 0o644)?;
-    Ok((program, copied))
+    put(
+        Path::new(RULE_FILE),
+        rule_text(user, &program).as_bytes(),
+        0o644,
+        false,
+    )?;
+    Ok((program, named))
 }
 
 fn status() -> i32 {
@@ -338,5 +421,45 @@ mod tests {
         std::fs::write(&home, b"x").unwrap();
         assert!(!root_protected(&home));
         let _ = std::fs::remove_file(home);
+    }
+
+    #[test]
+    fn a_folder_others_can_write_is_not_protected() {
+        // /tmp is world-writable (sticky), so nothing under it is root's alone.
+        assert!(!folders_protected(Path::new("/tmp/rochcpu")));
+        assert!(folders_protected(Path::new("/usr/bin/sh")) || !Path::new("/usr/bin").exists());
+    }
+
+    #[test]
+    fn only_the_program_copy_needs_folders_root_alone_can_write() {
+        // A folder root does not own, as /etc/polkit-1/rules.d is on Fedora (polkitd, 0700).
+        let dir = std::env::temp_dir().join(format!("rochcpu-rules-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let refused = put(&dir.join("rochcpu"), b"x", 0o755, true).unwrap_err();
+        assert!(refused.contains("someone other than root"), "{refused}");
+        // The rule goes ahead (and, run without root, fails only at handing the file to root).
+        let rule = put(&dir.join("49-rochcpu.rules"), b"x", 0o644, false);
+        assert!(
+            rule.as_ref().is_ok() || rule.as_ref().is_err_and(|e| e.starts_with("chown")),
+            "{rule:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_same_file_is_recognised_under_another_name() {
+        let dir = std::env::temp_dir().join(format!("rochcpu-same-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b, c) = (dir.join("a"), dir.join("b"), dir.join("c"));
+        std::fs::write(&a, b"x").unwrap();
+        std::fs::write(&c, b"x").unwrap();
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+        assert!(same_file(&a, &b));
+        assert!(!same_file(&a, &c), "equal bytes are not the same file");
+        assert!(!same_file(&a, &dir.join("missing")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

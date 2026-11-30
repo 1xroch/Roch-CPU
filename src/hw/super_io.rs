@@ -186,16 +186,29 @@ impl SuperIo {
         &self.named_rails
     }
 
-    /// Names the rails of a board whose ITE wiring has been confirmed against its BIOS readings.
-    /// Gigabyte Z890 AORUS TACHYON ICE: Roch Viewer's map for the IT8696E at 0x2E (VIN0 Vcore,
-    /// VIN5 CPU VNNAON, VIN6 VCCSA), 12 mV per step with no divider.
+    /// Names the rails of a board whose ITE wiring has been confirmed against its BIOS readings,
+    /// all on the IT8696E at 0x2E, 12 mV per step with no divider:
+    ///
+    /// * Gigabyte Z890 AORUS TACHYON ICE: Roch Viewer's map (VIN0 Vcore, VIN5 CPU VNNAON,
+    ///   VIN6 VCCSA).
+    /// * Gigabyte X870 AORUS TACHYON ICE: Roch Viewer's map, read against HWiNFO 8.52 and the
+    ///   SMU's own SVI3 telemetry on the same boot (VIN0 Vcore, VIN4 VDDCR_SOC, VIN5 VDD_MISC,
+    ///   VIN6 the memory controller's VDDIO). Without it the Log said "Board rails: none readable"
+    ///   on the board it was read on.
     pub fn with_board_rails(mut self, board_product: &str) -> SuperIo {
-        if self.kind == SuperIoKind::Ite
-            && self.sio_port == 0x2E
-            && self.name == "ITE IT8696"
-            && board_product.trim().eq_ignore_ascii_case("Z890 AORUS TACHYON ICE")
-        {
+        if self.kind != SuperIoKind::Ite || self.sio_port != 0x2E || self.name != "ITE IT8696" {
+            return self;
+        }
+        let board = board_product.trim();
+        if board.eq_ignore_ascii_case("Z890 AORUS TACHYON ICE") {
             self.named_rails = vec![("CPU Vcore", 0), ("CPU VNNAON", 5), ("VCCSA", 6)];
+        } else if board.eq_ignore_ascii_case("X870 AORUS TACHYON ICE") {
+            self.named_rails = vec![
+                ("CPU Vcore", 0),
+                ("CPU VCORE SoC", 4),
+                ("CPU VCORE MISC", 5),
+                ("CPU VDDIO/MC", 6),
+            ];
         }
         self
     }
@@ -361,7 +374,7 @@ impl SuperIo {
         Ok((Some(detected), format!("{name} at LPC 0x{port:02X}, hardware monitor at 0x{addr:04X}")))
     }
 
-    fn identify_nuvoton(chip: u16) -> (SuperIoKind, &'static str) {
+    pub(crate) fn identify_nuvoton(chip: u16) -> (SuperIoKind, &'static str) {
         match chip {
             0xC732 => (SuperIoKind::NuvotonEc, "Nuvoton NCT6683D"),
             0xD440 => (SuperIoKind::NuvotonEc, "Nuvoton NCT6686D"),
@@ -422,18 +435,30 @@ impl SuperIo {
 
     // ---------------------------------------------------------------- register access
     fn read_byte_ec(&self, address: u16) -> Result<u8> {
-        let page = (address >> 8) as u8;
-        let index = (address & 0xFF) as u8;
-        let sw = Instant::now();
-        while self.drv.read_io_port_byte(self.base + EC_PAGE)? != EC_PAGE_FREE && sw.elapsed().as_millis() < 200 {
-            native::sleep_ms(1);
-        }
-        self.drv.write_io_port_byte(self.base + EC_PAGE, EC_PAGE_FREE)?;
-        self.drv.write_io_port_byte(self.base + EC_PAGE, page)?;
-        self.drv.write_io_port_byte(self.base + EC_INDEX, index)?;
-        let result = self.drv.read_io_port_byte(self.base + EC_DATA)?;
-        self.drv.write_io_port_byte(self.base + EC_PAGE, EC_PAGE_FREE)?;
-        Ok(result)
+        self.ec_access(address, || self.drv.read_io_port_byte(self.base + EC_DATA))
+    }
+
+    /// One EC-space access (the non-strict path): wait for the page register to read free, select
+    /// the page and index, run `data`, and free the page whatever happened. A page still taken
+    /// after 200 ms belongs to someone else's transfer (the EC firmware's, another tool's) and
+    /// is left to it: this used to take it over anyway, its page select landing under the other
+    /// side's data access, and a driver error part way left the page taken.
+    fn ec_access<T>(&self, address: u16, data: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.wait_for_free_ec_page_strict()?;
+        let body = (|| -> Result<T> {
+            self.drv
+                .write_io_port_byte(self.base + EC_PAGE, EC_PAGE_FREE)?;
+            self.drv
+                .write_io_port_byte(self.base + EC_PAGE, (address >> 8) as u8)?;
+            self.drv
+                .write_io_port_byte(self.base + EC_INDEX, (address & 0xFF) as u8)?;
+            data()
+        })();
+        with_finally(
+            body,
+            self.drv
+                .write_io_port_byte(self.base + EC_PAGE, EC_PAGE_FREE),
+        )
     }
 
     fn read_byte_bank(&self, address: u16) -> Result<u8> {
@@ -586,18 +611,11 @@ impl SuperIo {
                 if self.kind != SuperIoKind::NuvotonEc {
                     return Ok(false);
                 }
-                let page = (address >> 8) as u8;
-                let index = (address & 0xFF) as u8;
-                let sw = Instant::now();
-                while self.drv.read_io_port_byte(self.base + EC_PAGE)? != EC_PAGE_FREE && sw.elapsed().as_millis() < 200 {
-                    native::sleep_ms(1);
-                }
-                self.drv.write_io_port_byte(self.base + EC_PAGE, EC_PAGE_FREE)?;
-                self.drv.write_io_port_byte(self.base + EC_PAGE, page)?;
-                self.drv.write_io_port_byte(self.base + EC_INDEX, index)?;
-                self.drv.write_io_port_byte(self.base + EC_DATA, value)?;
-                self.drv.write_io_port_byte(self.base + EC_PAGE, EC_PAGE_FREE)?;
-                Ok(true)
+                self.ec_access(address, || {
+                    self.drv
+                        .write_io_port_byte(self.base + EC_DATA, value)
+                        .map(|()| true)
+                })
             },
             false,
         )
@@ -625,5 +643,90 @@ impl SuperIo {
             }
         }
         list
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hw::ec_mailbox::fakes::{EcFakeDriver, fake_sio};
+
+    #[test]
+    fn a_busy_ec_page_is_left_to_its_owner() {
+        // Another transfer holds page 4 and does not let go within the wait.
+        let driver = EcFakeDriver::with(|s| s.ec_selected_page = 0x04);
+        let sio = fake_sio(&driver);
+        let writes = driver.io_writes();
+        assert_eq!(sio.read_raw(0x0120), 0);
+        assert!(!sio.write_raw(0x0470, 0x55));
+        assert_eq!(
+            driver.io_writes(),
+            writes,
+            "took over a page another transfer held"
+        );
+        assert_eq!(driver.ec_selected_page(), 0x04);
+    }
+
+    #[test]
+    fn a_failed_ec_access_still_frees_the_page() {
+        let driver = EcFakeDriver::with(|s| s.fail_command_result_once = true);
+        let sio = fake_sio(&driver);
+        assert_eq!(sio.read_raw(0x0463), 0);
+        assert_eq!(
+            driver.ec_selected_page(),
+            EC_PAGE_FREE,
+            "a driver error left the EC page taken"
+        );
+    }
+
+    #[test]
+    fn board_rail_maps_apply_only_to_their_board() {
+        let drv: Arc<dyn KernelDriver> = EcFakeDriver::new();
+        let ite = || {
+            SuperIo::new(
+                drv.clone(),
+                0x2E,
+                0x0A40,
+                SuperIoKind::Ite,
+                "ITE IT8696".into(),
+            )
+        };
+        let x870 = ite().with_board_rails("X870 AORUS TACHYON ICE");
+        assert_eq!(
+            x870.named_rails(),
+            [
+                ("CPU Vcore", 0),
+                ("CPU VCORE SoC", 4),
+                ("CPU VCORE MISC", 5),
+                ("CPU VDDIO/MC", 6)
+            ]
+        );
+        assert_eq!(x870.sa_channel(), None);
+        assert!(!x870.vdd2_input_is_dram());
+        assert_eq!(
+            ite()
+                .with_board_rails("Z890 AORUS TACHYON ICE")
+                .sa_channel(),
+            Some(6)
+        );
+        assert!(
+            ite()
+                .with_board_rails("X870 AORUS ELITE WIFI7")
+                .named_rails()
+                .is_empty()
+        );
+        let other_chip = SuperIo::new(
+            drv.clone(),
+            0x2E,
+            0x0A40,
+            SuperIoKind::Ite,
+            "ITE IT8689".into(),
+        );
+        assert!(
+            other_chip
+                .with_board_rails("X870 AORUS TACHYON ICE")
+                .named_rails()
+                .is_empty()
+        );
     }
 }

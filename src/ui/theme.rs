@@ -15,8 +15,19 @@ static DARK: AtomicBool = AtomicBool::new(false);
 static PREVIEW: AtomicBool = AtomicBool::new(false);
 static LOADED: Once = Once::new();
 
+/// `%LOCALAPPDATA%\Roch CPU\theme.txt` on Windows; on Linux `~/.config/RochCPU/theme.txt`
+/// (or under `$XDG_CONFIG_HOME`), beside Roch Viewer's and Roch Monitor's settings. Linux used to
+/// look for LOCALAPPDATA too, which it never has, so the choice was never saved there.
 fn preference_path() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Roch CPU").join("theme.txt"))
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Roch CPU"));
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .map(|config| config.join("RochCPU"));
+    base.map(|dir| dir.join("theme.txt"))
 }
 
 /// Light unless the user has chosen dark.
@@ -48,7 +59,11 @@ pub fn toggle() -> Result<()> {
     let dark = !is_dark();
     DARK.store(dark, Ordering::SeqCst);
     if !PREVIEW.load(Ordering::SeqCst) {
-        let path = preference_path().ok_or_else(|| anyhow::anyhow!("LOCALAPPDATA is not set."))?;
+        let path = preference_path().ok_or_else(|| {
+            anyhow::anyhow!(
+                "No settings folder: LOCALAPPDATA (Windows) or HOME (Linux) is not set."
+            )
+        })?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }

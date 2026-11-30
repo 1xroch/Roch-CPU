@@ -34,6 +34,7 @@ pub mod intel_cpu;
 pub mod msi_core_voltage;
 pub mod oc_mailbox;
 pub mod pmic_voltage_measurement;
+pub mod port_policy;
 pub mod smbios;
 pub mod smbus_i801;
 #[cfg(target_os = "linux")]

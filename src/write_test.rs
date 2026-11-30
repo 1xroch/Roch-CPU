@@ -20,8 +20,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, bail};
 
 use crate::hw::KernelDriver;
+use crate::hw::asus_board_control::{AsusBoardControl, SvidState};
 use crate::hw::ddr5_dimm::Ddr5Dimm;
 use crate::hw::intel_cpu::IntelCpu;
+use crate::hw::msi_core_voltage;
 use crate::hw::native;
 use crate::hw::oc_mailbox::OcMailbox;
 use crate::hw::super_io::SuperIo;
@@ -34,6 +36,13 @@ const MSR_RING: u32 = 0x620;
 const MSR_RING_STATUS: u32 = 0x621;
 const MSR_POWER: u32 = 0x610;
 const DOMAINS: [i32; 3] = [OcMailbox::DOMAIN_CORE, OcMailbox::DOMAIN_RING, OcMailbox::DOMAIN_SA];
+/// The ASUS board-control voltages the rows can write in place of the mailbox ones.
+const ASUS_RAILS: [u32; 4] = [
+    AsusBoardControl::CORE_ID,
+    AsusBoardControl::SA_ID,
+    AsusBoardControl::L2_ID,
+    AsusBoardControl::RING_ID,
+];
 
 struct Report {
     text: String,
@@ -43,9 +52,12 @@ struct Report {
 }
 
 impl Report {
+    /// Never panics: `println!` does when stdout has gone (`--write-test | head`), and a panic
+    /// on the way to `restore` would leave every test value in place.
     fn line(&mut self, s: impl AsRef<str>) {
+        use std::io::Write as _;
         let s = s.as_ref();
-        println!("{s}");
+        let _ = writeln!(std::io::stdout(), "{s}");
         self.text.push_str(s);
         self.text.push('\n');
     }
@@ -75,6 +87,10 @@ struct Snapshot {
     dimms: Vec<(Option<f64>, Option<f64>, Option<f64>)>,
     /// Board regulator targets (mV) by row id, for the rails the board holds fixed.
     vr: Vec<(&'static str, u16)>,
+    /// MSI's board regulator for the core, which the core voltage row writes with the mailbox.
+    msi_core: Option<msi_core_voltage::State>,
+    /// ASUS's own voltage controls, which replace the mailbox rows on ASUS boards.
+    asus: Vec<(u32, Option<SvidState>)>,
 }
 
 #[cfg(target_os = "linux")]
@@ -112,6 +128,13 @@ fn take(hw: &HardwareModel, cpu: &IntelCpu, dimms: &[Arc<Ddr5Dimm>]) -> Result<S
         domains: DOMAINS.iter().map(|&dom| (dom, cpu.mailbox().read_domain(dom).ok().map(|s| OcMailbox::encode(&s)))).collect(),
         dimms: dimms.iter().map(|m| (m.read_vdd(), m.read_vddq(), m.read_vpp())).collect(),
         vr: vr_targets(hw),
+        msi_core: hw.core_voltage().map(|cv| cv.read_state()).transpose()?,
+        asus: hw.asus_control().map_or_else(Vec::new, |a| {
+            ASUS_RAILS
+                .iter()
+                .map(|&id| (id, a.read_svid(id).ok()))
+                .collect()
+        }),
     })
 }
 
@@ -129,6 +152,13 @@ fn restore(hw: &HardwareModel, cpu: &IntelCpu, dimms: &[Arc<Ddr5Dimm>], s: &Snap
     let d = cpu.driver().as_ref();
     let p = cpu.first_p_thread();
     let mut failures = Vec::new();
+    // MSI's core regulator before the mailbox, in the order the row itself writes the pair.
+    if let (Some(cv), Some(state)) = (hw.core_voltage(), s.msi_core)
+        && cv.read_state().ok() != Some(state)
+        && let Err(e) = cv.restore(state)
+    {
+        failures.push(format!("MSI core regulator back to {state}: {e}"));
+    }
     put_msr(d, MSR_TURBO, s.p_turbo, p, &mut failures);
     for &(t, v) in &s.e_turbo {
         put_msr(d, MSR_ATOM_TURBO, v, t, &mut failures);
@@ -165,8 +195,16 @@ fn restore(hw: &HardwareModel, cpu: &IntelCpu, dimms: &[Arc<Ddr5Dimm>], s: &Snap
             }
         }
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = hw;
+    if let Some(asus) = hw.asus_control() {
+        for &(id, state) in &s.asus {
+            let Some(state) = state else { continue };
+            if asus.read_svid(id).ok() != Some(state)
+                && let Err(e) = asus.set_svid(state, id)
+            {
+                failures.push(format!("ASUS voltage 0x{id:08X} back to {state:?}: {e}"));
+            }
+        }
+    }
     for (m, &(vdd, vddq, vpp)) in dimms.iter().zip(&s.dimms) {
         let rails: [(&str, Option<f64>, Option<f64>, &dyn Fn(f64) -> Result<()>); 3] = [
             ("VDD", vdd, m.read_vdd(), &|v| m.write_vdd(v)),
@@ -529,7 +567,12 @@ fn tests(r: &mut Report, hw: &HardwareModel, cpu: &Arc<IntelCpu>, dimms: &[Arc<D
         r.check("core offset accepted", false, "refused");
     }
     if !core_locked {
-        apply(r, hw, "core_off", 0.0);
+        // 0 mV is a value of its own on an offset row; put back what the CPU started with.
+        let ok = hw.restore_default("core_off");
+        r.line(format!(
+            "    restore core_off: {}",
+            if ok { "restored" } else { "refused" }
+        ));
     }
 
     // ---- core override

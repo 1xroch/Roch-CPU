@@ -312,6 +312,7 @@ mod linux {
     use std::collections::HashMap;
     use std::fs::File;
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::path::PathBuf;
     use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
     use std::time::{Duration, Instant};
@@ -469,18 +470,37 @@ mod linux {
     }
 
     fn lock_file(name: &str) -> Option<File> {
-        let path = lock_dir().join(lock_file_name(name));
-        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).ok()?;
-        // Created by root (the CLI under sudo): hand it to the desk user, so the window can
-        // still open it later.
+        open_lock_file(&lock_dir().join(lock_file_name(name)))
+    }
+
+    fn open_lock_file(path: &std::path::Path) -> Option<File> {
+        // The folder belongs to the desk user, so under sudo anything running as them could have
+        // left a link at this name pointing at a file of root's. O_NOFOLLOW refuses to open
+        // through one, and the hand-over below goes through the descriptor, never the path.
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .ok()?;
         if super::is_root() {
-            let uid = desktop_uid();
-            // SAFETY: a path we just opened; failure only costs the window the cross-process half.
-            if let Ok(c) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) {
-                unsafe { libc::chown(c.as_ptr(), uid, u32::MAX) };
-            }
+            hand_to_desk_user(&file);
         }
         Some(file)
+    }
+
+    /// Created by root (the CLI under sudo): hand the lock file to the desk user, so the window
+    /// can still open it later. Only a plain file root owns with no other name (a hard link would
+    /// make this give away whatever it also names), and only through the open descriptor.
+    fn hand_to_desk_user(file: &File) {
+        let Ok(meta) = file.metadata() else { return };
+        if !meta.is_file() || meta.nlink() != 1 || meta.uid() != 0 {
+            return;
+        }
+        // SAFETY: an fd this process owns; failure only costs the window the cross-process half.
+        unsafe { libc::fchown(file.as_raw_fd(), desktop_uid(), u32::MAX) };
     }
 
     /// Whether a kernel hwmon driver is using the Super I/O. Its register accesses cannot be
@@ -592,6 +612,31 @@ mod linux {
                 self.entry.released.notify_one();
             }
             Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_lock_file_is_never_opened_through_a_link() {
+            let dir =
+                std::env::temp_dir().join(format!("rochcpu-lock-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let target = dir.join("someone-elses-file");
+            std::fs::write(&target, b"keep").unwrap();
+            let link = dir.join(lock_file_name(r"Global\Access_ISABUS.HTP.Method"));
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(open_lock_file(&link).is_none(), "opened through a symlink");
+            assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+            std::fs::remove_file(&link).unwrap();
+            assert!(
+                open_lock_file(&link).is_some(),
+                "a plain new lock file must still open"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }

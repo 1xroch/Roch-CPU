@@ -100,15 +100,17 @@ impl CurveOptimizerDialog {
                 }
             }
         }
+        // Re-read first: `fill` writes its own status line, which used to replace this one, so a
+        // failed apply showed as a plain "read back from the SMU".
+        if self.amd.has_curve_optimizer_readback {
+            self.fill();
+        }
         self.status = if failed == 0 {
             format!("Applied {ok} core(s) at {}.", text::clock())
         } else {
             format!("{ok} applied, {failed} failed.")
         };
         self.status_tone = if failed == 0 { Tone::Text } else { Tone::Danger };
-        if self.amd.has_curve_optimizer_readback {
-            self.fill();
-        }
     }
 
     /// Shows the dialog; returns false once it has been closed.
@@ -174,5 +176,139 @@ impl CurveOptimizerDialog {
         if theme::button_at(ui, refresh, "Refresh", false, true, theme::base()).clicked() {
             self.fill();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use anyhow::{Result, bail};
+
+    use super::super::model::{HeaderInfo, IntelInfo, LiveReadings, LogSink};
+    use super::*;
+    use crate::model::memory_voltage_link::MemoryVoltageGrid;
+    use crate::model::setting::Setting;
+
+    /// Two cores that read back and refuse every Curve Optimizer write, as with PBO off.
+    struct Refusing;
+
+    impl UiModel for Refusing {
+        fn amd(&self) -> Option<AmdInfo> {
+            Some(AmdInfo {
+                is_supported: true,
+                has_curve_optimizer: true,
+                has_curve_optimizer_readback: true,
+                co_range: 50,
+            })
+        }
+        fn amd_cores(&self) -> Vec<CoreInfo> {
+            (0..2)
+                .map(|i| CoreInfo {
+                    index: i,
+                    ccd: 0,
+                    core_in_ccd: i,
+                    label: format!("Core {i}"),
+                    location: format!("CCD 0 core {i}"),
+                })
+                .collect()
+        }
+        fn read_curve_optimizer(&self, _core: &CoreInfo) -> Option<i32> {
+            Some(0)
+        }
+        fn apply_curve_optimizer(&self, _core: &CoreInfo, _margin: i32) -> Result<()> {
+            bail!("rejected: prerequisite not met")
+        }
+        // The dialog reaches nothing else.
+        fn subscribe_log(&self, _sink: LogSink) {}
+        fn initialize(&self) {}
+        fn settings(&self) -> Vec<Setting> {
+            Vec::new()
+        }
+        fn apply(&self, _id: &str, _value: f64) -> bool {
+            false
+        }
+        fn refresh(&self, _id: &str) {}
+        fn refresh_all(&self) {}
+        fn restore_all_defaults(&self) -> i32 {
+            0
+        }
+        fn set_current(&self, _id: &str, _value: Option<f64>) {}
+        fn read_live(&self) -> LiveReadings {
+            LiveReadings::default()
+        }
+        fn measure_bclk(&self) -> Option<f64> {
+            None
+        }
+        fn last_bclk(&self) -> Option<f64> {
+            None
+        }
+        fn header(&self) -> HeaderInfo {
+            HeaderInfo::default()
+        }
+        fn driver_status(&self) -> String {
+            String::new()
+        }
+        fn driver_loaded(&self) -> bool {
+            true
+        }
+        fn intel(&self) -> Option<IntelInfo> {
+            None
+        }
+        fn oc_locked(&self) -> bool {
+            false
+        }
+        fn mailbox_available(&self) -> bool {
+            false
+        }
+        fn voltage_access_restriction(&self) -> Option<String> {
+            None
+        }
+        fn core_voltage_status(&self) -> String {
+            String::new()
+        }
+        fn core_voltage_ignored(&self) -> bool {
+            false
+        }
+        fn core_voltage_target_read_failed(&self) -> bool {
+            false
+        }
+        fn smu_available(&self) -> bool {
+            true
+        }
+        fn pbo_allowed(&self) -> bool {
+            true
+        }
+        fn pawnio_installed(&self) -> bool {
+            true
+        }
+        fn memory_grids(&self) -> HashMap<String, MemoryVoltageGrid> {
+            HashMap::new()
+        }
+        fn read_p_core_ratio_ceilings(&self) -> Result<Vec<i32>> {
+            Ok(Vec::new())
+        }
+        fn write_p_core_ratio_ceilings(&self, _ratios: &[i32]) -> Result<()> {
+            Ok(())
+        }
+        fn read_e_cluster_ratios(&self) -> Result<Vec<(String, i32)>> {
+            Ok(Vec::new())
+        }
+        fn write_e_cluster_ratios(&self, _ratios: &[i32]) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_apply_stays_on_screen_after_the_read_back() {
+        let mut d = CurveOptimizerDialog::new(Arc::new(Refusing));
+        d.apply();
+        assert_eq!(d.status, "0 applied, 2 failed.");
+        assert_eq!(d.status_tone, Tone::Danger);
+        assert!(
+            d.rows
+                .iter()
+                .all(|r| r.tone == Tone::Danger && r.status.contains("prerequisite"))
+        );
     }
 }

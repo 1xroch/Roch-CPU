@@ -4,15 +4,16 @@
 post_install() {
   cat <<'END'
 Roch CPU asks for your password through pkexec each time the window starts. To stop that, once:
-  sudo rochcpu setup
+  sudo /usr/bin/rochcpu setup
 Installed from this package, setup names /usr/bin/rochcpu itself, so updates keep it working.
 END
 }
 
 post_upgrade() {
   # A setup made from a home install named a copy in /usr/local/bin, not this package's program.
+  # The full path matters: sudo's own PATH finds that copy before /usr/bin/rochcpu.
   if [ -e /usr/local/bin/rochcpu ]; then
-    echo "Run 'sudo rochcpu setup' once more so the password-free helper is this package's rochcpu."
+    echo "Run 'sudo /usr/bin/rochcpu setup' once more so the password-free helper is this package's rochcpu."
   fi
   return 0
 }

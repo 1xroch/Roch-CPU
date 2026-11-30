@@ -35,7 +35,8 @@ pub struct Setting {
     pub live: Option<LiveFn>,
     /// Applies a value. `None` makes the row read-only.
     pub write: Option<WriteFn>,
-    /// Called when the user enters 0 (restore default). `None`: write `default_value`.
+    /// Called to restore the default: the user entering 0 on a row whose range cannot reach 0, or
+    /// Reset to Default. `None`: write `default_value`.
     pub restore_default: Option<RestoreFn>,
     pub note: Option<String>,
     /// Why `max` is where it is, when that is not obvious; added to the out-of-range message.
@@ -77,6 +78,13 @@ impl Setting {
 
     pub fn read_only(&self) -> bool {
         self.write.is_none()
+    }
+
+    /// Whether 0 is a setting of its own here (a voltage offset, a Curve Optimizer count) rather
+    /// than the "put back the start-up value" every row whose range cannot reach 0 reads it as.
+    /// An offset row the BIOS left at -50 mV could otherwise never be set to 0 mV.
+    pub fn zero_is_value(&self) -> bool {
+        self.min < 0.0 && self.max > 0.0
     }
 
     pub fn range_text(&self) -> String {

@@ -279,6 +279,10 @@ impl BclkMeter {
                 let p0 = self.read_pm_timer()?;
                 let mut ratios: Vec<i32> = Vec::new();
                 let mut p1;
+                // The same bound as measure_tsc_hz: a timer that never advances (a FADT naming
+                // the wrong port, a port that reads back one constant) otherwise held this core
+                // busy at the highest priority for good, in the Linux helper as in the window.
+                let guard = Instant::now();
                 loop {
                     for _ in 0..50_000 {
                         x = x * 1.0000001 + 1e-9;
@@ -290,6 +294,9 @@ impl BclkMeter {
                     p1 = self.read_pm_timer()?;
                     if (p1.wrapping_sub(p0) & mask) >= target_ticks {
                         break;
+                    }
+                    if guard.elapsed().as_millis() as i64 > sample_ms as i64 * 5 + 200 {
+                        bail!("ACPI PM timer did not advance.");
                     }
                 }
                 let Some(c1) = self.drv.read_msr(IA32_FIXED_CTR1, -1) else { return Ok(None) };
@@ -330,7 +337,8 @@ impl BclkMeter {
 }
 
 /// Locates the ACPI PM timer in a FADT (`FACP`) table: (I/O port or 0, 32-bit timer, status).
-fn parse_fadt(fadt: Option<&[u8]>) -> (u16, bool, String) {
+/// The Linux helper reads the same table to know which port the measurement may read.
+pub(crate) fn parse_fadt(fadt: Option<&[u8]>) -> (u16, bool, String) {
     let Some(fadt) = fadt.filter(|f| f.len() >= 80) else {
         return (0, false, "ACPI FADT not available".to_string());
     };
@@ -377,5 +385,93 @@ mod tests {
 
         f[208] = 0; // system memory: not usable
         assert_eq!(parse_fadt(Some(&f)), (0, false, "ACPI PM timer not in I/O space".to_string()));
+    }
+
+    /// A driver whose PM timer port always reads the same value, and whose counter MSRs read 0.
+    struct StuckTimer {
+        msr_writes: std::sync::Mutex<Vec<(u32, u64)>>,
+    }
+
+    impl KernelDriver for StuckTimer {
+        fn name(&self) -> String {
+            "simulation".into()
+        }
+        fn is_open(&self) -> bool {
+            true
+        }
+        fn read_msr(&self, _index: u32, _cpu: i32) -> Option<u64> {
+            Some(0)
+        }
+        fn write_msr(&self, index: u32, value: u64, _cpu: i32) -> bool {
+            native::lock(&self.msr_writes).push((index, value));
+            true
+        }
+        fn read_io_port_byte(&self, _port: u16) -> Result<u8> {
+            bail!("not used")
+        }
+        fn read_io_port_word(&self, _port: u16) -> Result<u16> {
+            bail!("not used")
+        }
+        fn read_io_port_dword(&self, _port: u16) -> Result<u32> {
+            Ok(0x1234)
+        }
+        fn write_io_port_byte(&self, _port: u16, _value: u8) -> Result<()> {
+            bail!("not used")
+        }
+        fn write_io_port_word(&self, _port: u16, _value: u16) -> Result<()> {
+            bail!("not used")
+        }
+        fn write_io_port_dword(&self, _port: u16, _value: u32) -> Result<()> {
+            bail!("not used")
+        }
+        fn read_pci_config(
+            &self,
+            _bus: u8,
+            _device: u8,
+            _function: u8,
+            _offset: u16,
+        ) -> Option<u32> {
+            None
+        }
+        fn write_pci_config(
+            &self,
+            _bus: u8,
+            _device: u8,
+            _function: u8,
+            _offset: u16,
+            _value: u32,
+        ) -> bool {
+            false
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[test]
+    fn a_stuck_pm_timer_ends_the_cycle_measurement() {
+        let drv = Arc::new(StuckTimer {
+            msr_writes: std::sync::Mutex::new(Vec::new()),
+        });
+        let meter = BclkMeter {
+            drv: drv.clone(),
+            pm_timer_port: 0x1808,
+            timer_32bit: true,
+            status: String::new(),
+        };
+        let started = Instant::now();
+        let r = meter.measure_bclk_from_cycles(0, 10);
+        assert!(r.is_err(), "{r:?}");
+        assert!(
+            started.elapsed().as_secs() < 10,
+            "the measurement only ended after {:?}",
+            started.elapsed()
+        );
+        // The counters it borrowed were put back even so.
+        let writes = native::lock(&drv.msr_writes);
+        assert_eq!(
+            writes[writes.len() - 2..],
+            [(IA32_PERF_GLOBAL_CTRL, 0), (IA32_FIXED_CTR_CTRL, 0)]
+        );
     }
 }

@@ -6,10 +6,13 @@
 //!
 //! * **MSRs** go through `/dev/cpu/N/msr` (the `msr` module, loaded here when missing). Any MSR
 //!   may be read; only the ones Roch CPU tunes may be written: see [`msr_write_is_allowed`].
-//! * **I/O ports** go through `in`/`out` after `iopl(3)`. The legacy ports below 0x200 are refused
-//!   except the Super I/O and EC index pairs, and 0xCF8-0xCFF always are: 0xCF9 is the reset
-//!   control register, one byte there restarts the machine, and the kernel uses CF8/CFC itself
-//!   under a lock user space cannot take.
+//! * **I/O ports** go through `in`/`out` after `iopl(3)`, and only the ones the hardware monitor
+//!   and the BCLK measurement use: see [`PortPolicy`]. The hardware monitor's window is the one
+//!   this side reads from the Super I/O itself at start-up, and a client's writes to the Super
+//!   I/O's configuration can only select a logical device (see [`ConfigWrites`]). The SMBus host
+//!   controllers, the ACPI and power-management blocks and 0xCF8-0xCFF never are reachable:
+//!   0xCF9 is the reset control register, one byte there restarts the machine, and the kernel
+//!   uses CF8/CFC itself under a lock user space cannot take.
 //! * **PCI configuration space** goes through sysfs, never CF8/CFC, for the same reason. A
 //!   function powered down to D3cold reads as absent rather than being woken. Writes reach only
 //!   the AMD SMN index/data pair on the host bridge.
@@ -21,14 +24,16 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
+use std::ops::RangeInclusive;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::Mutex;
 
 use anyhow::{Result, anyhow, bail};
 
 use super::super::native::{self, lock};
+use super::super::port_policy::{self, ConfigWrites, PortIo, PortPolicy};
 use super::super::{KernelDriver, KernelSmbus};
 
 /// The MSRs Roch CPU writes, and nothing else: the microcode-signature reset, the OC mailbox,
@@ -72,18 +77,95 @@ pub fn msr_write_is_allowed(index: u32) -> bool {
     MSR_WRITE_ALLOWLIST.contains(&index)
 }
 
-/// Whether a port may be touched at all. Nothing below 0x200 is needed but the Super I/O index
-/// pairs and the EC; down there are the keyboard controller's reset line at 0x64 and fast reset
-/// at 0x92, and 0xCF9 is the reset control register.
-pub fn port_is_allowed(port: u16, width: u8) -> bool {
-    let last = port.saturating_add(width.saturating_sub(1) as u16);
-    if port <= 0xCFF && last >= 0xCF8 {
-        return false;
+/// This machine's port policy: its FADT, the ranges its SMBus controllers, TCO watchdog and ACPI
+/// hold, and the Super I/O's hardware-monitor windows read now. Needs root (the FADT, the real
+/// addresses in /proc/ioports) and raised IOPL.
+fn policy_for_this_machine() -> PortPolicy {
+    let fadt = std::fs::read("/sys/firmware/acpi/tables/FACP").ok();
+    let (claimed, amd_fch) = claimed_ranges();
+    PortPolicy::new(fadt.as_deref(), claimed, amd_fch, superio_monitor_bases())
+}
+
+/// The ranges the kernel and the PCI SMBus controllers (class 0x0C05) claim: the controllers'
+/// BARs from sysfs and `/proc/ioports`' SMBus, TCO and ACPI entries. Also whether a controller is
+/// AMD's (or Hygon's) FCH, whose host registers are fixed ports rather than a BAR.
+fn claimed_ranges() -> (Vec<RangeInclusive<u16>>, bool) {
+    let mut claimed =
+        port_policy::claimed_ioports(&std::fs::read_to_string("/proc/ioports").unwrap_or_default());
+    let mut amd_fch = false;
+    let Ok(devices) = std::fs::read_dir("/sys/bus/pci/devices") else {
+        return (claimed, amd_fch);
+    };
+    for device in devices.flatten() {
+        let read =
+            |leaf: &str| std::fs::read_to_string(device.path().join(leaf)).unwrap_or_default();
+        let class =
+            u32::from_str_radix(read("class").trim().trim_start_matches("0x"), 16).unwrap_or(0);
+        if class >> 8 != 0x0C05 {
+            continue;
+        }
+        let vendor =
+            u32::from_str_radix(read("vendor").trim().trim_start_matches("0x"), 16).unwrap_or(0);
+        amd_fch |= matches!(vendor, 0x1022 | 0x1D94);
+        claimed.extend(port_policy::io_windows(&read("resource")));
     }
-    if port >= 0x200 {
-        return true;
+    (claimed, amd_fch)
+}
+
+/// The Super I/O configuration ports, straight to the hardware.
+struct RawPorts;
+
+impl PortIo for RawPorts {
+    fn inb(&mut self, port: u16) -> u8 {
+        // SAFETY: IOPL is raised on this thread (`open` does so first); only the configuration
+        // pairs at 0x2E/0x4E are reached, by `port_policy::monitor_bases`.
+        unsafe { port_in(port, 1) as u8 }
     }
-    width == 1 && matches!(port, 0x2E | 0x2F | 0x4E | 0x4F | 0x62 | 0x66)
+    fn outb(&mut self, port: u16, value: u8) {
+        // SAFETY: as above.
+        unsafe { port_out(port, 1, value as u32) }
+    }
+}
+
+/// The Super I/O's hardware-monitor bases, read here so a client cannot name a window: the
+/// same detection `SuperIo` runs, under the ISA bus lock Roch Viewer and Roch Monitor share.
+/// `None` when a kernel hwmon driver owns the chip: then its configuration pair is left alone
+/// too. Empty when the lock stays taken: the configuration pair works, the readings do not.
+fn superio_monitor_bases() -> Option<Vec<u16>> {
+    if native::superio_owned_by_kernel().is_some() {
+        return None;
+    }
+    let Ok(isa) = native::NamedMutex::create(Some(r"Global\Access_ISABUS.HTP.Method")) else {
+        return Some(Vec::new());
+    };
+    if !isa.wait(1000) {
+        return Some(Vec::new());
+    }
+    let bases = port_policy::monitor_bases(&mut RawPorts);
+    let _ = isa.release();
+    Some(bases)
+}
+
+/// Where the running helper holds its lock, in root's own /run.
+const HELPER_LOCK: &str = "/run/rochcpu-helper.lock";
+
+/// One helper at a time, for as long as the returned file is open. [`ConfigWrites`] tracks which
+/// Super I/O register a client's data write lands in from that client's own index writes; with a
+/// second helper running, its client could move the chip's index in between.
+pub fn claim_single_helper() -> Result<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(HELPER_LOCK)
+        .map_err(|e| anyhow!("{HELPER_LOCK}: {e}"))?;
+    // SAFETY: an fd this function owns.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        bail!("Another Roch CPU window already has the hardware helper; close it to use this one.");
+    }
+    Ok(file)
 }
 
 /// The DDR5 SPD hubs (0x50-0x57) and PMICs (0x48-0x4F), plus the DIMM thermal sensors
@@ -197,8 +279,10 @@ unsafe fn port_out(port: u16, width: u8, value: u32) {
 pub struct Direct {
     msr: Mutex<HashMap<u32, File>>,
     i2c: Mutex<HashMap<u32, File>>,
-    /// Port sequences are short; one lock keeps two threads from interleaving single accesses.
-    io: Mutex<()>,
+    /// Port sequences are short; one lock keeps two threads from interleaving single accesses,
+    /// and holds what the client's Super I/O configuration writes may do.
+    io: Mutex<ConfigWrites>,
+    ports: PortPolicy,
     last_error: Mutex<Option<String>>,
 }
 
@@ -230,7 +314,13 @@ impl Direct {
             modprobe("i2c-dev");
         }
         ensure_iopl()?;
-        let d = Direct { msr: Mutex::new(HashMap::new()), i2c: Mutex::new(HashMap::new()), io: Mutex::new(()), last_error: Mutex::new(None) };
+        let d = Direct {
+            msr: Mutex::new(HashMap::new()),
+            i2c: Mutex::new(HashMap::new()),
+            io: Mutex::new(ConfigWrites::default()),
+            ports: policy_for_this_machine(),
+            last_error: Mutex::new(None),
+        };
         // Prove the MSR path works before claiming the driver is open.
         if d.read_msr(0x10, 0).is_none() {
             bail!("Reading MSRs through /dev/cpu/0/msr failed: {}", d.last_error().unwrap_or_default());
@@ -275,7 +365,7 @@ impl Direct {
     }
 
     pub fn port_in(&self, port: u16, width: u8) -> Result<u32> {
-        if !matches!(width, 1 | 2 | 4) || !port_is_allowed(port, width) {
+        if !self.ports.allows(port, width, false) {
             bail!("Port 0x{port:X} is not one Roch CPU uses; refused.");
         }
         ensure_iopl()?;
@@ -285,11 +375,16 @@ impl Direct {
     }
 
     pub fn port_out(&self, port: u16, width: u8, value: u32) -> Result<()> {
-        if !matches!(width, 1 | 2 | 4) || !port_is_allowed(port, width) {
+        if !self.ports.allows(port, width, true) {
             bail!("Port 0x{port:X} is not one Roch CPU uses; refused.");
         }
         ensure_iopl()?;
-        let _g = lock(&self.io);
+        let mut config = lock(&self.io);
+        if !config.permits(port, value as u8) {
+            bail!(
+                "Super I/O write 0x{value:02X} at 0x{port:X} would reprogram the chip, not select a device; refused."
+            );
+        }
         // SAFETY: as above.
         unsafe { port_out(port, width, value) };
         Ok(())
@@ -463,20 +558,6 @@ impl KernelDriver for Direct {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn reset_ports_and_the_pci_selector_are_never_reachable() {
-        for port in [0x64u16, 0x92, 0xCF8, 0xCF9, 0xCFC, 0x70, 0x80] {
-            assert!(!port_is_allowed(port, 1), "port 0x{port:X}");
-        }
-        // A dword at 0xCF6 would reach 0xCF9.
-        assert!(!port_is_allowed(0xCF6, 4));
-        for port in [0x2Eu16, 0x2F, 0x4E, 0x4F, 0x62, 0x66, 0xA45, 0x1808, 0xEFA0] {
-            assert!(port_is_allowed(port, 1), "port 0x{port:X}");
-        }
-        assert!(port_is_allowed(0x1808, 4));
-        assert!(!port_is_allowed(0x2E, 2));
-    }
 
     #[test]
     fn only_tuning_msrs_are_writable() {

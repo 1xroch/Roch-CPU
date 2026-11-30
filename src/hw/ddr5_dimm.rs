@@ -9,7 +9,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 
 use super::Smbus;
@@ -72,10 +72,21 @@ impl Ddr5Dimm {
     pub const PMIC_BASE: u8 = 0x48;
 
     // PMIC5000 (JESD301) registers
-    pub const R_SWA_PWR: u8 = 0x0C; // 125 mW / LSB
-    pub const R_SWB_PWR: u8 = 0x0D;
+    /// Rail telemetry: VDD in 0x0C (eight bits), VDDQ in 0x0E and VPP in 0x0F (six bits each).
+    /// Power at 125 mW per count, or current as a share of the rail's limit: see
+    /// [`R_TELEMETRY_MODE`](Self::R_TELEMETRY_MODE).
+    pub const R_SWA_PWR: u8 = 0x0C;
     pub const R_SWC_PWR: u8 = 0x0E;
     pub const R_SWD_PWR: u8 = 0x0F;
+    /// Bit 1: in power mode the VDD register carries the total of the three rails.
+    pub const R_TELEMETRY_TOTAL: u8 = 0x1A;
+    /// Bit 6: the telemetry registers report power (set) or current (clear). This kit's PMIC
+    /// (ID 8A12) reads 0x05, current mode.
+    pub const R_TELEMETRY_MODE: u8 = 0x1B;
+    /// Configured current limits: VDD [7:6] and VDDQ [3:2] at 3-6 A, VPP [1:0] at 0.5-1.25 A.
+    pub const R_CURRENT_LIMIT: u8 = 0x20;
+    /// Bit 3: VDD runs two phases, and its current figure counts one of them.
+    pub const R_PHASE_CONFIG: u8 = 0x29;
     pub const R_SWA_VOUT: u8 = 0x21; // VDD  : bits 7:1, 800 mV base, 5 or 10 mV per step (calibrated)
     pub const R_SWB_VOUT: u8 = 0x23; // VDD second phase (0 = follows SWA)
     pub const R_SWC_VOUT: u8 = 0x25; // VDDQ : bits 7:1, 800 mV base, 5 or 10 mV per step (calibrated)
@@ -409,15 +420,32 @@ impl Ddr5Dimm {
             vdd_step = 10;
         }
         // The 0x23 extension was seen on one ID 8A12 kit. Only treat 0x23 as a VDDQ extension when
-        // it looks like one: zero with the enable bit clear, or set with the bit set - and never
-        // equal to the VDD setpoint, which is what a genuine second VDD phase (SWB) looks like.
+        // it looks like one: zero with the enable bit clear, or with the bit set, any count but the
+        // VDD setpoint, which is what a genuine second VDD phase (SWB) looks like. Zero with the
+        // bit set is the extension switched on with nothing in it: Dragon Power's first step up,
+        // and what `write_vddq_extended` leaves after VDDQ comes back to 1.435 V or below. Refusing
+        // it lost the extension (and every VDDQ above 1.435 V) from the next start on.
+        //
+        // And only where VDD runs a single phase (R29h bit 3 clear; this kit reads 0x80). With a
+        // second phase, 0x23 may be that phase's set-point, where 0 means "follows SWA" and looks
+        // exactly like an extension at zero: a VDDQ above 1.435 V would then write an extension
+        // count into a VDD set-point. Unreadable counts as two phases. Without the extension the
+        // VDDQ scale then fails to calibrate when one is in force, and VDDQ writes are refused.
         let ext_plausible = self.pmic_vendor() == Self::VDDQ_EXTENSION_PMIC && {
             let pmic = self.pmic_address();
-            match (self.bus.read_byte(pmic, Self::R_VDDQ_EXTENSION_CTRL), self.bus.read_byte(pmic, Self::R_VDDQ_EXTENSION)) {
-                (Some(ctrl), Some(r23)) if ctrl & Self::VDDQ_EXTENSION_ENABLE == 0 => r23 == 0,
-                (Some(_), Some(r23)) => r23 != 0 && r23 != ra,
-                _ => false,
-            }
+            let single_phase = self
+                .bus
+                .read_byte(pmic, Self::R_PHASE_CONFIG)
+                .is_some_and(|c| c & 0x08 == 0);
+            single_phase
+                && match (
+                    self.bus.read_byte(pmic, Self::R_VDDQ_EXTENSION_CTRL),
+                    self.bus.read_byte(pmic, Self::R_VDDQ_EXTENSION),
+                ) {
+                    (Some(ctrl), Some(r23)) if ctrl & Self::VDDQ_EXTENSION_ENABLE == 0 => r23 == 0,
+                    (Some(_), Some(r23)) => r23 == 0 || r23 != ra,
+                    _ => false,
+                }
         };
         let ext = if ext_plausible { self.read_vddq_extension_v().unwrap_or(0.0) } else { 0.0 };
         let q5 = (decode(rc, 800, 5) + ext - adc_c).abs() <= CALIBRATION_TOLERANCE_V;
@@ -467,30 +495,17 @@ impl Ddr5Dimm {
         self.read_rail(Self::R_SWD_VOUT, 1500, 5)
     }
 
-    /// Power draw per rail in mW (SWA+SWB = VDD, SWC = VDDQ, SWD = VPP); `None` when not reported.
-    /// Returns (vdd, vddq, vpp).
+    /// Power draw per rail in mW (VDD, VDDQ, VPP); `None` when not reported. Reads only: the rail
+    /// voltages a current reading needs are the set-points, not ADC samples.
     pub fn read_power_mw(&self) -> (Option<f64>, Option<f64>, Option<f64>) {
         if !self.has_pmic() {
             return (None, None, None);
         }
         let pmic = self.pmic_address();
-        let mut vdd = None;
-        let mut vddq = None;
-        let mut vpp = None;
-        if let Some(a) = self.bus.read_byte(pmic, Self::R_SWA_PWR) {
-            let mut v = a as f64 * 125.0;
-            if let Some(b) = self.bus.read_byte(pmic, Self::R_SWB_PWR) {
-                v += b as f64 * 125.0;
-            }
-            vdd = Some(v);
-        }
-        if let Some(c) = self.bus.read_byte(pmic, Self::R_SWC_PWR) {
-            vddq = Some(c as f64 * 125.0);
-        }
-        if let Some(d) = self.bus.read_byte(pmic, Self::R_SWD_PWR) {
-            vpp = Some(d as f64 * 125.0);
-        }
-        (vdd, vddq, vpp)
+        decode_power_mw(
+            |reg| self.bus.read_byte(pmic, reg),
+            (self.read_vdd(), self.read_vddq(), self.read_vpp()),
+        )
     }
 
     // ---------------------------------------------------------------- writes
@@ -543,9 +558,14 @@ impl Ddr5Dimm {
         // left alone. Mirror it only when it really was a copy of SWA: on this kit's PMIC (ID 8A12)
         // register 0x23 is not a VDD phase but the VDDQ extension MSI Dragon Power uses above
         // 1.435 V (0x23 = 13 -> +65 mV), and copying a VDD code (e.g. 0x8C) into it would push
-        // VDDQ up by ~0.7 V.
+        // VDDQ up by ~0.7 V. A VDDQ set through the extension can hold a count that happens to
+        // equal the VDD code, so where 0x23 is (or may be) the extension it is never touched.
         let swa_before = self.bus.read_byte(self.pmic_address(), Self::R_SWA_VOUT);
-        let swb_before = self.bus.read_byte(self.pmic_address(), Self::R_SWB_VOUT);
+        let swb_before = if self.vddq_extension_may_be_in_use() {
+            None
+        } else {
+            self.bus.read_byte(self.pmic_address(), Self::R_SWB_VOUT)
+        };
         self.write_rail(Self::R_SWA_VOUT, v, "VDD", Self::ADC_SWA, decode(v, 800, step))?;
         if let (Some(swa), Some(swb)) = (swa_before, swb_before) {
             if swb != 0 && swb == swa {
@@ -553,6 +573,17 @@ impl Ddr5Dimm {
             }
         }
         Ok(())
+    }
+
+    /// Register 0x23 is, or may be, the VDDQ extension: calibrated as one, or an ID 8A12 PMIC
+    /// with the enable bit set or unreadable.
+    fn vddq_extension_may_be_in_use(&self) -> bool {
+        self.has_vddq_extension()
+            || self.pmic_vendor() == Self::VDDQ_EXTENSION_PMIC
+                && self
+                    .bus
+                    .read_byte(self.pmic_address(), Self::R_VDDQ_EXTENSION_CTRL)
+                    .is_none_or(|ctrl| ctrl & Self::VDDQ_EXTENSION_ENABLE != 0)
     }
 
     pub fn write_vddq(&self, volts: f64) -> Result<()> {
@@ -593,6 +624,13 @@ impl Ddr5Dimm {
     /// VDDQ on the PMIC with the 0x23 extension, the way MSI Dragon Power writes it. Never passes
     /// through a higher voltage than the start or the target: going down, the extension is cleared
     /// before SWC moves; going up, SWC reaches its top before the extension is added.
+    ///
+    /// Nothing is rolled back when a step fails, deliberately: every state the sequence passes
+    /// through lies between the start and the target, both values the user had or asked for,
+    /// and the row reads back where it stopped. Writing the start back would be more writes on a
+    /// bus that has just failed one, for no lower voltage. What must not happen is a step taken
+    /// on a guess, so the registers it decides from are read first and an unreadable one stops
+    /// it before anything is written.
     fn write_vddq_extended(&self, volts: f64) -> Result<()> {
         let pmic = self.pmic_address();
         let top = decode(0xFE, 800, 5); // 1.435 V
@@ -605,7 +643,16 @@ impl Ddr5Dimm {
             .read_byte(pmic, Self::R_VDDQ_EXTENSION_CTRL)
             .ok_or_else(|| anyhow::anyhow!("{}: PMIC register 0x2B could not be read.", self.slot_name))?;
         let enabled = ctrl & Self::VDDQ_EXTENSION_ENABLE != 0;
-        let current_ext = if enabled { self.bus.read_byte(pmic, Self::R_VDDQ_EXTENSION).unwrap_or(0) } else { 0 };
+        // Taken as 0 when unreadable, an extension in force was neither cleared on the way down
+        // (VDDQ stayed up to 1.065 V above the target) nor lowered before SWC rose to its top on
+        // the way up (overshooting both the start and the target).
+        let current_ext = if enabled {
+            self.bus.read_byte(pmic, Self::R_VDDQ_EXTENSION).ok_or_else(|| {
+                anyhow!("{}: PMIC register 0x23 (VDDQ extension) could not be read; nothing was written.", self.slot_name)
+            })?
+        } else {
+            0
+        };
         if ext_counts == 0 {
             if current_ext != 0 {
                 self.write_register_verified(Self::R_VDDQ_EXTENSION, 0, "VDDQ extension")?;
@@ -655,6 +702,55 @@ impl Ddr5Dimm {
     }
 }
 
+/// Rail power in mW (VDD, VDDQ, VPP) from the PMIC's telemetry registers, read through `reg`,
+/// and the rails' voltages. Follows ZenStates-Core's decode, as Roch Viewer does (checked there
+/// against ZenTimings on this kit): R1Bh bit 6 says what the registers hold. Set, power at
+/// 125 mW per count. Clear, current as a share of the rail's configured limit (VDD's count is
+/// eight bits of it, doubled when the rail runs two phases; VDDQ's and VPP's six), which the
+/// voltage turns into power. Reading current-mode counts as 125 mW each made this kit's idle
+/// 3/1/0 into 375 and 125 mW. Unknown mode: nothing, rather than a guess at the unit.
+fn decode_power_mw(
+    reg: impl Fn(u8) -> Option<u8>,
+    volts: (Option<f64>, Option<f64>, Option<f64>),
+) -> (Option<f64>, Option<f64>, Option<f64>) {
+    let Some(mode) = reg(Ddr5Dimm::R_TELEMETRY_MODE) else {
+        return (None, None, None);
+    };
+    let vdd = reg(Ddr5Dimm::R_SWA_PWR).map(f64::from);
+    let vddq = reg(Ddr5Dimm::R_SWC_PWR).map(|v| f64::from(v & 0x3F));
+    let vpp = reg(Ddr5Dimm::R_SWD_PWR).map(|v| f64::from(v & 0x3F));
+    if mode & 0x40 != 0 {
+        let (vdd, vddq, vpp) = (
+            vdd.map(|c| c * 125.0),
+            vddq.map(|c| c * 125.0),
+            vpp.map(|c| c * 125.0),
+        );
+        // VDD's register can carry the sum of all three; its own share is what is left.
+        if reg(Ddr5Dimm::R_TELEMETRY_TOTAL).is_some_and(|t| t & 0x02 != 0)
+            && let (Some(total), Some(q), Some(p)) = (vdd, vddq, vpp)
+            && total >= q + p
+        {
+            return (Some(total - q - p), Some(q), Some(p));
+        }
+        return (vdd, vddq, vpp);
+    }
+    let Some(limits) = reg(Ddr5Dimm::R_CURRENT_LIMIT) else {
+        return (None, None, None);
+    };
+    let vdd_limit_a = [3.0, 4.0, 5.0, 6.0][((limits >> 6) & 3) as usize];
+    let vddq_limit_a = [3.0, 4.0, 5.0, 6.0][((limits >> 2) & 3) as usize];
+    let vpp_limit_a = [0.5, 0.75, 1.0, 1.25][(limits & 3) as usize];
+    let phases = reg(Ddr5Dimm::R_PHASE_CONFIG).map(|c| if c & 0x08 != 0 { 2.0 } else { 1.0 });
+    let mw = |count: Option<f64>, amps_per_count: f64, v: Option<f64>| {
+        Some(count? * amps_per_count * v? * 1000.0)
+    };
+    (
+        phases.and_then(|p| mw(vdd, vdd_limit_a / 256.0 * p, volts.0)),
+        mw(vddq, vddq_limit_a / 64.0, volts.1),
+        mw(vpp, vpp_limit_a / 64.0, volts.2),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -683,6 +779,8 @@ mod tests {
         next_failure: Failure,
         /// Model the ID 8A12 PMIC: VDDQ at 5 mV plus the 0x23 extension when 0x2B bit 3 is set.
         vddq_extension: bool,
+        /// Registers whose reads fail.
+        unreadable: Vec<u8>,
     }
 
     struct FakeBus(Mutex<FakeBusState>);
@@ -690,7 +788,13 @@ mod tests {
     impl FakeBus {
         fn new() -> Arc<FakeBus> {
             let registers = HashMap::from([(0x30, 0), (0x21, 120), (0x23, 0), (0x25, 110), (0x27, 120)]);
-            Arc::new(FakeBus(Mutex::new(FakeBusState { registers, trace: Vec::new(), next_failure: Failure::None, vddq_extension: false })))
+            Arc::new(FakeBus(Mutex::new(FakeBusState {
+                registers,
+                trace: Vec::new(),
+                next_failure: Failure::None,
+                vddq_extension: false,
+                unreadable: Vec::new(),
+            })))
         }
         fn with_failure(failure: Failure) -> Arc<FakeBus> {
             let b = FakeBus::new();
@@ -748,6 +852,9 @@ mod tests {
                     _ => 1.2,
                 };
                 return Some((volts / 0.015).round_ties_even() as u8);
+            }
+            if st.unreadable.contains(&command) {
+                return None;
             }
             Some(st.registers.get(&command).copied().unwrap_or(0))
         }
@@ -975,6 +1082,174 @@ mod tests {
         let lower = t.iter().position(|x| x == "W 48:25=F8").expect("SWC not lowered");
         assert!(clear < lower, "SWC lowered before the extension was cleared: {t:?}");
         assert!((dimm.read_vddq().unwrap() - 1.42).abs() < 1e-9);
+    }
+
+    /// A calibrated ID 8A12 DIMM at 1.460 V through the extension.
+    fn extended_dimm() -> (Arc<FakeBus>, Ddr5Dimm) {
+        let bus = FakeBus::new();
+        {
+            let mut st = lock(&bus.0);
+            st.vddq_extension = true;
+            st.registers.insert(0x25, 0xF4); // 1.410 V at 5 mV
+            st.registers.insert(0x2B, 0x62);
+        }
+        let dimm = dimm_on(&bus);
+        lock(&dimm.state).pmic_vendor = "ID 8A12".into();
+        dimm.calibrate();
+        dimm.write_vddq(1.46).unwrap();
+        (bus, dimm)
+    }
+
+    #[test]
+    fn the_extension_is_still_found_after_vddq_came_back_below_1435() {
+        let (bus, dimm) = extended_dimm();
+        dimm.write_vddq(1.42).unwrap();
+        // The extension is on with nothing in it, as the way down leaves it.
+        {
+            let st = lock(&bus.0);
+            assert_eq!((st.registers[&0x2B], st.registers[&0x23]), (0x6A, 0));
+        }
+        // The next start-up must still offer VDDQ above 1.435 V.
+        let next = dimm_on(&bus);
+        lock(&next.state).pmic_vendor = "ID 8A12".into();
+        next.calibrate();
+        assert!(next.has_vddq_extension(), "{}", next.calibration_note());
+        assert!((next.vddq_ceiling_v() - Ddr5Dimm::VDDQ_EXTENSION_MAX_V).abs() < 1e-9);
+        next.write_vddq(1.5).unwrap();
+        assert!((next.read_vddq().unwrap() - 1.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn an_unreadable_extension_stops_the_write_before_anything_moves() {
+        let (bus, dimm) = extended_dimm();
+        lock(&bus.0).unreadable.push(0x23);
+        bus.clear_trace();
+        for target in [1.42, 1.48] {
+            assert!(
+                dimm.write_vddq(target).is_err(),
+                "wrote {target} V on a guessed extension"
+            );
+        }
+        let writes: Vec<String> = bus
+            .trace()
+            .into_iter()
+            .filter(|t| t.starts_with('W'))
+            .collect();
+        assert!(writes.is_empty(), "registers written: {writes:?}");
+        let st = lock(&bus.0);
+        assert_eq!(
+            (st.registers[&0x25], st.registers[&0x23]),
+            (0xFE, 5),
+            "still 1.460 V"
+        );
+    }
+
+    #[test]
+    fn a_vdd_write_leaves_the_vddq_extension_alone() {
+        let (bus, dimm) = extended_dimm();
+        // An extension count that happens to equal the VDD code (0x21 = 120).
+        lock(&bus.0).registers.insert(0x23, 120);
+        dimm.write_vdd(1.42).unwrap();
+        let st = lock(&bus.0);
+        assert_eq!(st.registers[&0x21], 124);
+        assert_eq!(
+            st.registers[&0x23], 120,
+            "the VDD code was mirrored into the VDDQ extension"
+        );
+    }
+
+    fn regs(pairs: &[(u8, u8)]) -> impl Fn(u8) -> Option<u8> {
+        let map: HashMap<u8, u8> = pairs.iter().copied().collect();
+        move |r| map.get(&r).copied()
+    }
+
+    #[test]
+    fn rail_power_follows_the_telemetry_mode() {
+        let volts = (Some(1.5), Some(1.44), Some(1.8));
+        let close = |a: Option<f64>, b: f64| a.is_some_and(|a| (a - b).abs() < 1e-6);
+        // This kit at idle: current mode (R1B 0x05), limits 6/6/1.25 A (R20 0xCF), one phase.
+        let bench: [(u8, u8); 7] = [
+            (0x0C, 3),
+            (0x0E, 1),
+            (0x0F, 0),
+            (0x1B, 0x05),
+            (0x1A, 0),
+            (0x20, 0xCF),
+            (0x29, 0x80),
+        ];
+        let (vdd, vddq, vpp) = decode_power_mw(regs(&bench), volts);
+        assert!(close(vdd, 3.0 * 6.0 / 256.0 * 1.5 * 1000.0), "{vdd:?}");
+        assert!(close(vddq, 1.0 * 6.0 / 64.0 * 1.44 * 1000.0), "{vddq:?}");
+        assert!(close(vpp, 0.0));
+        // ZenTimings read 0.242-0.276 W for the module over the same window.
+        assert!((vdd.unwrap() + vddq.unwrap() - 240.5).abs() < 0.5);
+        // Two VDD phases double VDD's share.
+        let mut dual = bench.to_vec();
+        dual[6] = (0x29, 0x88);
+        assert!(close(
+            decode_power_mw(regs(&dual), volts).0,
+            2.0 * vdd.unwrap()
+        ));
+        // Power mode: 125 mW per count, and a combined total split back out.
+        let mut power = bench.to_vec();
+        power[3] = (0x1B, 0x45);
+        assert_eq!(
+            decode_power_mw(regs(&power), volts),
+            (Some(375.0), Some(125.0), Some(0.0))
+        );
+        power[4] = (0x1A, 0x02);
+        power[0] = (0x0C, 8);
+        assert_eq!(
+            decode_power_mw(regs(&power), volts),
+            (Some(875.0), Some(125.0), Some(0.0))
+        );
+        // No mode register, or current mode without the limits: no guess at the unit.
+        assert_eq!(
+            decode_power_mw(regs(&bench[..3]), volts),
+            (None, None, None)
+        );
+        assert_eq!(
+            decode_power_mw(regs(&[(0x0C, 3), (0x1B, 0x05)]), volts),
+            (None, None, None)
+        );
+    }
+
+    #[test]
+    fn a_second_vdd_phase_rules_out_the_extension_whatever_0x23_holds() {
+        // ID 8A12 with VDD on two phases (R29h bit 3): 0x23 = 0 is "the second phase follows SWA",
+        // with the enable bit clear or set, and reads the same as an extension at zero.
+        for ctrl in [0x62u8, 0x6A] {
+            let bus = FakeBus::new();
+            {
+                let mut st = lock(&bus.0);
+                st.vddq_extension = true;
+                st.registers.insert(0x25, 0xF4);
+                st.registers.insert(0x2B, ctrl);
+                st.registers.insert(0x29, 0x88);
+            }
+            let dimm = dimm_on(&bus);
+            lock(&dimm.state).pmic_vendor = "ID 8A12".into();
+            dimm.calibrate();
+            assert!(
+                !dimm.has_vddq_extension(),
+                "0x2B 0x{ctrl:02X}: a VDD phase taken for the extension"
+            );
+            // Capped at SWC's own range, so 0x23 is never written for VDDQ.
+            assert!(dimm.write_vddq(1.46).is_err());
+            assert_eq!(lock(&bus.0).registers[&0x23], 0);
+        }
+        // The phase register unreadable: no extension either.
+        let bus = FakeBus::new();
+        {
+            let mut st = lock(&bus.0);
+            st.vddq_extension = true;
+            st.registers.insert(0x25, 0xF4);
+            st.unreadable.push(0x29);
+        }
+        let dimm = dimm_on(&bus);
+        lock(&dimm.state).pmic_vendor = "ID 8A12".into();
+        dimm.calibrate();
+        assert!(!dimm.has_vddq_extension());
     }
 
     #[test]

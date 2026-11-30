@@ -7,7 +7,7 @@ use std::any::Any;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0};
 #[cfg(windows)]
@@ -119,9 +119,7 @@ const CNT_KILL: u8 = 0x02;
 const PROTO_BYTE_DATA: u8 = 2 << 2;
 const PROTO_WORD_DATA: u8 = 3 << 2;
 
-const PROTO_BLOCK_DATA: u8 = 5 << 2;
 const STS_BYTE_DONE: u8 = 0x80;
-const BLOCK_DB: u16 = 0x07;
 
 /// `Thread.SpinWait(n)`; see `native::spin_wait`.
 fn spin_wait(iterations: u32) {
@@ -202,17 +200,35 @@ impl SmbusI801 {
         if !self.acquire() {
             return None;
         }
-        let r = self.transaction_core(address, command, protocol, read, data);
+        // Reading HST_STS claims INUSE_STS. Nothing is claimed when that read itself fails, so
+        // nothing is handed back then: the write would release another agent's claim.
+        let r = match self.inp(HST_STS) {
+            Ok(sts) => {
+                let r = self.transaction_core(sts, address, command, protocol, read, data);
+                // A driver error part way returned before the release at the end of the
+                // transaction, and the semaphore stayed claimed for every other tool.
+                if r.is_err() {
+                    let _ = self.out(HST_STS, STS_INUSE);
+                }
+                r
+            }
+            Err(e) => Err(e),
+        };
         self.release();
-        match r {
-            Ok(v) => v,
-            Err(_) => None,
-        }
+        r.ok().flatten()
     }
 
-    fn transaction_core(&self, address: u8, command: u8, protocol: u8, read: bool, data: u16) -> Result<Option<u16>> {
+    /// The transaction after the opening status read, `sts`.
+    fn transaction_core(
+        &self,
+        mut sts: u8,
+        address: u8,
+        command: u8,
+        protocol: u8,
+        read: bool,
+        data: u16,
+    ) -> Result<Option<u16>> {
         let mut result: u16 = 0;
-        let mut sts = self.inp(HST_STS)?;
         if (sts & STS_BUSY) != 0 {
             self.out(HST_CNT, CNT_KILL)?;
             native::sleep_ms(1);
@@ -266,82 +282,34 @@ impl SmbusI801 {
     // NOTE: a QuickCommand() scan lived here. Driving a bare address phase across every
     // address hung this board's SMBus - afterwards no device answered at all, including the DDR5
     // SPD hubs, and only a power cycle brought it back. Detect devices with a byte read instead.
+    //
+    // A byte-at-a-time block read lived here too, with no caller. It went rather than be fixed:
+    // after a KILL it cleared the status it had read before the KILL (leaving the FAILED flag the
+    // KILL sets to fail the transfer it then started), and it released the bus without waiting
+    // for the transfer's end, so another tool could start one under its STOP.
 
-    /// SMBus block read. Returns the payload, or `None` when the device does not answer.
-    pub fn block_read(&self, address: u8, command: u8) -> Option<Vec<u8>> {
+    /// Runs a recovery step under the same bus lock a transfer takes: a KILL or a soft reset under
+    /// another tool's transaction would cut it off part way (a PMIC write among them).
+    fn with_bus(&self, step: impl FnOnce() -> Result<String>) -> Result<String> {
         let _g = lock(&self.lock);
         if !self.acquire() {
-            return None;
+            bail!(
+                "another tool holds the SMBus lock (Global\\Access_SMBUS.HTP.Method); close it and try again"
+            );
         }
-        let r = self.block_read_core(address, command);
+        let r = step();
         self.release();
-        r.unwrap_or_default()
-    }
-
-    fn block_read_core(&self, address: u8, command: u8) -> Result<Option<Vec<u8>>> {
-        let mut sts = self.inp(HST_STS)?;
-        if (sts & STS_BUSY) != 0 {
-            self.out(HST_CNT, CNT_KILL)?;
-            native::sleep_ms(1);
-            self.out(HST_CNT, 0)?;
-            if (self.inp(HST_STS)? & STS_BUSY) != 0 {
-                self.out(HST_STS, STS_INUSE)?;
-                return Ok(None);
-            }
-        }
-        if (sts & STS_ALL_FLAGS) != 0 {
-            self.out(HST_STS, sts & STS_ALL_FLAGS)?;
-        }
-
-        self.out(XMIT_SLVA, (address << 1) | 1)?;
-        self.out(HST_CMD, command)?;
-        self.out(AUX_CTL, 0)?; // byte-at-a-time, no 32-byte buffer
-        self.out(HST_CNT, PROTO_BLOCK_DATA | CNT_START)?;
-
-        let sw = Instant::now();
-        let wait = |flag: u8| -> Result<bool> {
-            while sw.elapsed().as_millis() < 100 {
-                let s = self.inp(HST_STS)?;
-                if (s & STS_ERROR_FLAGS) != 0 {
-                    return Ok(false);
-                }
-                if (s & flag) != 0 {
-                    return Ok(true);
-                }
-                spin_wait(50);
-            }
-            Ok(false)
-        };
-
-        if !wait(STS_BYTE_DONE)? {
-            self.abort();
-            return Ok(None);
-        }
-        let count = self.inp(HST_D0)? as i32;
-        if !(1..=32).contains(&count) {
-            self.abort();
-            return Ok(None);
-        }
-        let mut data = vec![0u8; count as usize];
-        for i in 0..count {
-            data[i as usize] = self.inp(BLOCK_DB)?;
-            self.out(HST_STS, STS_BYTE_DONE)?; // advance to the next byte
-            if i < count - 1 && !wait(STS_BYTE_DONE)? {
-                self.abort();
-                return Ok(None);
-            }
-        }
-        sts = self.inp(HST_STS)?;
-        self.out(HST_STS, sts & STS_ALL_FLAGS)?;
-        self.out(HST_STS, STS_INUSE)?;
-        Ok(Some(data))
+        r
     }
 
     /// Bring the host controller back to idle. A transaction that was killed part way, or an
     /// address phase a device never completed, leaves BUSY or the in-use semaphore set and every
     /// later transfer then fails. This is the recovery path for that.
     pub fn reset(&self) -> Result<String> {
-        let _g = lock(&self.lock);
+        self.with_bus(|| self.reset_core())
+    }
+
+    fn reset_core(&self) -> Result<String> {
         let before = self.inp(HST_STS)?;
         for _ in 0..3 {
             self.out(HST_CNT, CNT_KILL)?;
@@ -367,7 +335,10 @@ impl SmbusI801 {
     /// Needed when HOST_BUSY latches high and a KILL will not clear it, which is what a killed
     /// or never-completed address phase leaves behind.
     pub fn hard_reset(&self) -> Result<String> {
-        let _g = lock(&self.lock);
+        self.with_bus(|| self.hard_reset_core())
+    }
+
+    fn hard_reset_core(&self) -> Result<String> {
         let Some(cfg) = self.drv.read_pci_config(self.bus, DEVICE, FUNCTION, 0x40) else {
             return Ok("could not read HSTCFG".to_string());
         };
@@ -383,17 +354,6 @@ impl SmbusI801 {
         let sts = self.inp(HST_STS)?;
         self.out(HST_STS, STS_INUSE)?; // the read above claimed the semaphore; release it
         Ok(format!("HSTCFG 0x{before:02X} -> 0x{after:02X}, HST_STS now 0x{sts:02X}"))
-    }
-
-    fn abort(&self) {
-        let _ = (|| -> Result<()> {
-            self.out(HST_CNT, CNT_KILL)?;
-            native::sleep_ms(1);
-            self.out(HST_CNT, 0)?;
-            self.out(HST_STS, STS_ALL_FLAGS)?;
-            self.out(HST_STS, STS_INUSE)?;
-            Ok(())
-        })();
     }
 }
 
@@ -416,5 +376,120 @@ impl Smbus for SmbusI801 {
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Port I/O at an i801 at 0xEFA0 that records every write, reads HST_STS as idle, and fails
+    /// reads of HST_STS or writes to one register when told to.
+    struct Ports {
+        writes: Mutex<Vec<(u16, u8)>>,
+        fail_status_read: bool,
+        fail_write_to: Option<u16>,
+    }
+
+    impl KernelDriver for Ports {
+        fn name(&self) -> String {
+            "simulation".into()
+        }
+        fn is_open(&self) -> bool {
+            true
+        }
+        fn read_msr(&self, _index: u32, _cpu: i32) -> Option<u64> {
+            None
+        }
+        fn write_msr(&self, _index: u32, _value: u64, _cpu: i32) -> bool {
+            false
+        }
+        fn read_io_port_byte(&self, port: u16) -> Result<u8> {
+            if port == 0xEFA0 + HST_STS && self.fail_status_read {
+                bail!("driver error");
+            }
+            Ok(0)
+        }
+        fn read_io_port_word(&self, _port: u16) -> Result<u16> {
+            bail!("not used")
+        }
+        fn read_io_port_dword(&self, _port: u16) -> Result<u32> {
+            bail!("not used")
+        }
+        fn write_io_port_byte(&self, port: u16, value: u8) -> Result<()> {
+            if Some(port) == self.fail_write_to {
+                bail!("driver error");
+            }
+            lock(&self.writes).push((port, value));
+            Ok(())
+        }
+        fn write_io_port_word(&self, _port: u16, _value: u16) -> Result<()> {
+            bail!("not used")
+        }
+        fn write_io_port_dword(&self, _port: u16, _value: u32) -> Result<()> {
+            bail!("not used")
+        }
+        fn read_pci_config(
+            &self,
+            _bus: u8,
+            _device: u8,
+            _function: u8,
+            _offset: u16,
+        ) -> Option<u32> {
+            None
+        }
+        fn write_pci_config(
+            &self,
+            _bus: u8,
+            _device: u8,
+            _function: u8,
+            _offset: u16,
+            _value: u32,
+        ) -> bool {
+            false
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    fn bus(fail_status_read: bool, fail_write_to: Option<u16>) -> (Arc<Ports>, SmbusI801) {
+        let ports = Arc::new(Ports {
+            writes: Mutex::new(Vec::new()),
+            fail_status_read,
+            fail_write_to,
+        });
+        // No global mutex: a test must not hold the one HWiNFO and the others share.
+        let smbus = SmbusI801 {
+            drv: ports.clone(),
+            bus: 0,
+            base: 0xEFA0,
+            pci_id: 0,
+            global_mutex: None,
+            lock: Mutex::new(()),
+        };
+        (ports, smbus)
+    }
+
+    #[test]
+    fn a_driver_error_part_way_hands_the_in_use_semaphore_back() {
+        let (ports, smbus) = bus(false, Some(0xEFA0 + HST_CMD));
+        assert_eq!(smbus.read_byte(0x50, 0), None);
+        let writes = lock(&ports.writes);
+        assert_eq!(
+            writes.last(),
+            Some(&(0xEFA0 + HST_STS, STS_INUSE)),
+            "{writes:X?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_opening_read_claims_nothing_and_releases_nothing() {
+        let (ports, smbus) = bus(true, None);
+        assert_eq!(smbus.read_byte(0x50, 0), None);
+        assert!(
+            lock(&ports.writes).is_empty(),
+            "released a semaphore it never claimed"
+        );
     }
 }

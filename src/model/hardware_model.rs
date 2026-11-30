@@ -8,8 +8,9 @@ use std::time::Instant;
 
 use anyhow::{Result, anyhow, bail};
 
-use super::setting::{Setting, SettingGroup};
+use super::setting::{Setting, SettingGroup, WriteFn};
 use crate::hw::amd_cpu::{AmdCore, AmdCpu};
+use crate::hw::amd_smu::LayoutCheck;
 use crate::hw::asus_board_control::{AsusBoardControl, SvidState};
 use crate::hw::bclk_controller::BclkController;
 use crate::hw::bclk_meter::BclkMeter;
@@ -27,7 +28,7 @@ use crate::hw::smbios::SmbiosInfo;
 use crate::hw::smbus_i801::SmbusI801;
 #[cfg(not(target_os = "linux"))]
 use crate::hw::smbus_piix4::SmbusPiix4;
-use crate::hw::super_io::SuperIo;
+use crate::hw::super_io::{SuperIo, SuperIoKind};
 use crate::hw::vdd2_rail::Vdd2Rail;
 use crate::hw::{KernelDriver, Smbus};
 
@@ -155,6 +156,11 @@ pub struct HardwareModel {
     driver: OnceLock<Arc<dyn KernelDriver>>,
 
     smbios: SmbiosInfo,
+    /// The full SMBIOS table, read through the helper once the driver is open: the raw table is
+    /// root's on Linux, so `smbios` came from the strings sysfs gives everyone, without the
+    /// AGESA string and the memory types.
+    #[cfg(target_os = "linux")]
+    raw_smbios: OnceLock<SmbiosInfo>,
     super_io_status: Mutex<String>,
     core_voltage_status: Mutex<String>,
     driver_status: Mutex<String>,
@@ -242,6 +248,8 @@ impl HardwareModel {
             }),
             driver: OnceLock::new(),
             smbios,
+            #[cfg(target_os = "linux")]
+            raw_smbios: OnceLock::new(),
             super_io_status: Mutex::new("not probed".into()),
             core_voltage_status: Mutex::new("not probed".into()),
             driver_status: Mutex::new("not loaded".into()),
@@ -291,6 +299,10 @@ impl HardwareModel {
         self.ctx.amd.get().is_some()
     }
     pub fn smbios(&self) -> &SmbiosInfo {
+        #[cfg(target_os = "linux")]
+        if let Some(full) = self.raw_smbios.get() {
+            return full;
+        }
         &self.smbios
     }
     pub fn bclk(&self) -> Option<Arc<BclkMeter>> {
@@ -435,6 +447,8 @@ impl HardwareModel {
                 if let Some(why) = crate::hw::linux::msr_write_restriction() {
                     self.emit(&format!("Warning: {why}. Register reads work; tuning writes will be refused."));
                 }
+                #[cfg(target_os = "linux")]
+                self.read_raw_smbios();
             }
             Err(e) => {
                 *lock(&self.driver_status) = "unavailable".into();
@@ -463,16 +477,39 @@ impl HardwareModel {
         }
 
         if self.cpu().is_some() {
-            let (asus, asus_status) = AsusBoardControl::try_create(&self.smbios.board_manufacturer);
+            let (asus, asus_status) =
+                AsusBoardControl::try_create(&self.smbios().board_manufacturer);
             if let Some(a) = asus {
                 let _ = self.asus_control.set(Arc::new(a));
             }
-            if contains_ci(&self.smbios.board_manufacturer, "ASUS") {
+            if contains_ci(&self.smbios().board_manufacturer, "ASUS") {
                 self.emit(&format!("ASUS control: {asus_status}"));
             }
         }
         self.build_settings();
         self.refresh_all(true);
+    }
+
+    /// Linux: the raw SMBIOS table through the helper, when this process could not read it
+    /// itself, so the AGESA string and the DIMM types (which name a DDR4 board's DRAM rail) are
+    /// known as they are on Windows. Kept only when it names the same board sysfs did.
+    #[cfg(target_os = "linux")]
+    fn read_raw_smbios(&self) {
+        use crate::hw::smbios::FirmwareTables;
+        let Some(driver) = self.driver() else { return };
+        if FirmwareTables::get(FirmwareTables::RSMB, 0).is_some() {
+            return;
+        }
+        let Some(raw) = FirmwareTables::get_with(driver.as_ref(), FirmwareTables::RSMB, 0) else {
+            return;
+        };
+        let full = SmbiosInfo::parse(&raw);
+        let same_board = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
+        if same_board(&full.board_product, &self.smbios.board_product)
+            && same_board(&full.board_manufacturer, &self.smbios.board_manufacturer)
+        {
+            let _ = self.raw_smbios.set(full);
+        }
     }
 
     fn initialize_smbus(&self, driver: &Arc<dyn KernelDriver>) {
@@ -520,9 +557,9 @@ impl HardwareModel {
     #[cfg(target_os = "linux")]
     fn initialize_board_vr(&self, driver: &Arc<dyn KernelDriver>) {
         use crate::hw::board_vr::{BoardVr, VrRail};
-        let (vr, status) = BoardVr::try_create(driver.clone(), &self.smbios.board_product);
+        let (vr, status) = BoardVr::try_create(driver.clone(), &self.smbios().board_product);
         let Some(vr) = vr else {
-            if crate::hw::board_vr::board_is_mapped(&self.smbios.board_product) {
+            if crate::hw::board_vr::board_is_mapped(&self.smbios().board_product) {
                 self.emit(&format!("Board regulators: {status}"));
             }
             return;
@@ -554,7 +591,10 @@ impl HardwareModel {
         *lock(&self.super_io_status) = status.clone();
         self.emit(&format!("Super I/O: {status}"));
         let Some(sio) = sio else { return Ok(()) };
-        let sio = Arc::new(sio.with_board_rails(&self.smbios.board_product).with_ddr4_labels(self.smbios.is_ddr4()));
+        let sio = Arc::new(
+            sio.with_board_rails(&self.smbios().board_product)
+                .with_ddr4_labels(self.smbios().is_ddr4()),
+        );
         let _ = self.super_io.set(sio.clone());
 
         let rails = sio.read_rails();
@@ -583,7 +623,7 @@ impl HardwareModel {
         // One mailbox instance (and so one transaction lock) shared by the clock generator and
         // VDD2, as in the .NET model.
         let mailbox = EcMailbox::new(sio.clone());
-        if self.cpu().is_some() && msi_board(&self.smbios) {
+        if self.cpu().is_some() && msi_board(self.smbios()) {
             // One bounded core-PAGE read/restore, before constructing the target row.
             // No voltage/mode target is changed, and periodic refresh never selects PAGE.
             self.initialize_core_voltage();
@@ -852,7 +892,7 @@ impl HardwareModel {
 
         // ---------------- FIVR voltages via OC mailbox ----------------
         let mb_ok = cpu.is_some() && self.mailbox_available();
-        let msi = msi_board(&self.smbios);
+        let msi = msi_board(self.smbios());
         let restriction = self.voltage_access_restriction();
         let core_voltage = self.core_voltage();
         let domain_readable = |d: i32| cpu.as_ref().is_some_and(|c| c.mailbox().read_domain(d).is_ok());
@@ -1213,32 +1253,36 @@ impl HardwareModel {
                 }
                 Ok(lock(&ctx.last_written).get(id).copied())
             });
+            // One path for a typed value and for "0" (the stock value): both are checked against
+            // the power table and both drop the cached table, so the row's next read is fresh
+            // rather than the one taken before the write.
+            let (a, ctx) = (amd.clone(), self.ctx.clone());
+            let put: WriteFn = Arc::new(move |v| {
+                let before = if ctx.table_fresh() { limit(&a) } else { None };
+                write(&a, v)?;
+                lock(&ctx.last_written).insert(id.to_string(), v);
+                let check = a.smu().verify_layout(id, &|| limit(&a), before, v);
+                *lock(&ctx.table_read_at) = None;
+                match check {
+                    LayoutCheck::Followed => ctx.emit(&format!("{label}: the power table confirms {v:.0}.")),
+                    LayoutCheck::Held(held) => ctx.emit(&format!(
+                        "{label}: the SMU accepted {v:.0} but the power table holds {held:.0}: the firmware keeps its own limit there (an X3D part caps Tctl at its silicon maximum, for one), so {held:.0} is what is in force. If this CPU has no such cap, please report it with table version 0x{:08X}.",
+                        a.smu().table_version()
+                    )),
+                    LayoutCheck::Distrusted => ctx.emit(&format!(
+                        "{label}: the SMU accepted {v:.0} but the power table float this build expected for {label} did not follow. The limit is applied; this row now shows what is written here instead of reading it back. Please report your CPU and table version 0x{:08X}.",
+                        a.smu().table_version()
+                    )),
+                    LayoutCheck::Unchecked => {}
+                }
+                Ok(())
+            });
             if live && writable {
-                let (a, ctx) = (amd.clone(), self.ctx.clone());
-                s.write = Some(Arc::new(move |v| {
-                    write(&a, v)?;
-                    lock(&ctx.last_written).insert(id.to_string(), v);
-                    let followed = a.smu().verify_layout(id, &|| limit(&a), v);
-                    *lock(&ctx.table_read_at) = None;
-                    match followed {
-                        Some(true) => ctx.emit(&format!("{label}: the power table confirms {v:.0}.")),
-                        Some(false) => ctx.emit(&format!(
-                            "{label}: the SMU accepted {v:.0} but the power table float this build expected for {label} did not follow. The limit is applied; this row now shows what is written here instead of reading it back. Please report your CPU and table version 0x{:08X}.",
-                            a.smu().table_version()
-                        )),
-                        None => {}
-                    }
-                    Ok(())
-                }));
+                s.write = Some(put.clone());
             }
             if live {
                 if let Some(v) = stock {
-                    let (a, ctx) = (amd.clone(), self.ctx.clone());
-                    s.restore_default = Some(Arc::new(move || {
-                        write(&a, v)?;
-                        lock(&ctx.last_written).insert(id.to_string(), v);
-                        Ok(())
-                    }));
+                    s.restore_default = Some(Arc::new(move || put(v)));
                 }
             }
             s.note = Some(note);
@@ -1473,8 +1517,11 @@ impl HardwareModel {
     /// CPU VDD2. Measured at the Super I/O either way; settable as well where the regulator on the
     /// EC's I2C bus answers, which is what the vendor tool drives.
     fn add_vdd2_row(&self, rows: &mut Vec<Setting>, sio: &Arc<SuperIo>) {
-        // MSI EC channel numbers are not labels for ASUS banked-Nuvoton inputs.
-        if !sio.named_rails().iter().any(|r| r.1 == SuperIo::RAIL_VDD2) {
+        // MSI EC channel numbers are not labels for ASUS banked-Nuvoton inputs, nor for an ITE
+        // board map that names its own input 4 (VDDCR_SOC on the X870 AORUS TACHYON ICE).
+        if sio.kind() != SuperIoKind::NuvotonEc
+            || !sio.named_rails().iter().any(|r| r.1 == SuperIo::RAIL_VDD2)
+        {
             return;
         }
         match sio.read_voltage(SuperIo::RAIL_VDD2) {
@@ -1712,15 +1759,28 @@ impl HardwareModel {
         s.id == "core_v" || s.id == "core_off"
     }
 
-    /// Applies one value by row id. Zero restores startup defaults.
+    /// Applies one value by row id. Zero restores startup defaults, except on a row where 0 is a
+    /// setting of its own (a voltage offset, a Curve Optimizer count): there it is written.
     pub fn apply(&self, id: &str, value: f64) -> bool {
         let Some(mut s) = self.setting(id) else { return false };
-        let ok = self.apply_row(&mut s, value);
+        let restore = value == 0.0 && !s.zero_is_value();
+        let ok = self.apply_row(&mut s, value, restore);
         self.store_row(&s);
         ok
     }
 
-    fn apply_row(&self, s: &mut Setting, value: f64) -> bool {
+    /// Puts one row back to its startup default (its own restore action, else the value read at
+    /// start-up), whatever its range.
+    pub fn restore_default(&self, id: &str) -> bool {
+        let Some(mut s) = self.setting(id) else {
+            return false;
+        };
+        let ok = self.apply_row(&mut s, 0.0, true);
+        self.store_row(&s);
+        ok
+    }
+
+    fn apply_row(&self, s: &mut Setting, value: f64, restore: bool) -> bool {
         s.last_error = None;
         s.last_result = None;
         let fail = |s: &mut Setting, message: String| {
@@ -1757,7 +1817,7 @@ impl HardwareModel {
         };
 
         let r: Result<bool> = (|| {
-            if value == 0.0 {
+            if restore {
                 if let Some(restore) = s.restore_default.clone() {
                     restore()?;
                 } else if let Some(d) = s.default_value {
@@ -1983,7 +2043,10 @@ impl HardwareModel {
             .filter(|s| s.available && !s.read_only() && s.current != s.default_value)
             .map(|s| s.id.clone())
             .collect();
-        candidates.iter().filter(|id| !self.apply(id, 0.0)).count() as i32
+        candidates
+            .iter()
+            .filter(|id| !self.restore_default(id))
+            .count() as i32
     }
 
     // ---------------------------------------------------------------- live
@@ -2003,8 +2066,8 @@ impl HardwareModel {
             }
             st.ring_ratio = Some(cpu.read_current_ring_ratio());
             st.e_core_ratio = cpu.read_max_current_e_ratio();
-            if let Ok(j) = cpu.read_package_energy_joules() {
-                st.package_watts = self.power_from_energy(j);
+            if let Ok((j, wrap)) = cpu.read_package_energy() {
+                st.package_watts = self.power_from_energy(j, wrap);
             }
         } else if let Some(amd) = self.amd() {
             st.package_temp_c = amd.read_temperature().map(|t| t.round_ties_even() as i32);
@@ -2012,24 +2075,22 @@ impl HardwareModel {
             st.core_mhz = Some(mhz);
             st.core_ratio = Some((mhz / 100.0).round_ties_even() as i32);
             st.core_vid = amd.read_core_vid();
-            if let Ok(j) = amd.read_package_energy_joules() {
-                st.package_watts = self.power_from_energy(j);
+            if let Ok((j, wrap)) = amd.read_package_energy() {
+                st.package_watts = self.power_from_energy(j, wrap);
             }
         }
         st
     }
 
     /// Package power from two RAPL energy counter samples; the first call only primes the counter.
-    fn power_from_energy(&self, joules: f64) -> Option<f64> {
+    /// `wrap` is the energy the 32-bit counter wraps at, which follows the CPU's own energy unit.
+    fn power_from_energy(&self, joules: f64, wrap: f64) -> Option<f64> {
         let now = Instant::now();
         let mut e = lock(&self.energy);
         let mut watts = None;
         if let Some(at) = e.1 {
             let dt = (now - at).as_secs_f64();
-            let mut de = joules - e.0;
-            if de < 0.0 {
-                de += 4294967296.0 * (1.0 / 65536.0); // 32-bit wrap at the common 1/65536 J unit
-            }
+            let de = energy_delta(e.0, joules, wrap);
             if dt > 0.2 {
                 watts = Some(de / dt);
             }
@@ -2042,6 +2103,14 @@ impl HardwareModel {
     pub fn measure_bclk(&self) -> Option<f64> {
         self.ctx.measure_bclk()
     }
+}
+
+/// Joules between two readings of a 32-bit RAPL counter that wraps at `wrap` joules: 2^32 of the
+/// CPU's energy unit, so 65536 J at AMD's (and some Intel parts') 1/65536 J, 262144 J at Raptor
+/// Lake's 1/16384 J. A wrap assumed at 65536 J there made one sample after it 196608 J too low.
+pub(crate) fn energy_delta(before: f64, after: f64, wrap: f64) -> f64 {
+    let de = after - before;
+    if de < 0.0 { de + wrap } else { de }
 }
 
 fn sign(v: f64) -> i32 {
@@ -2191,6 +2260,76 @@ mod tests {
         let hw = model();
         hw.settings().push(s);
         assert!(!hw.apply("cpu_ratio", 55.0) && hw.setting("cpu_ratio").unwrap().current.is_none(), "Stale cached value verified a failed read");
+    }
+
+    /// An offset row the BIOS left at -50 mV, recording every value written to it.
+    fn offset_row(written: &Arc<std::sync::Mutex<Vec<f64>>>) -> Setting {
+        let mut o = Setting::new(
+            "core_off",
+            "CPU Core Voltage Offset",
+            SettingGroup::Voltages,
+        );
+        o.unit = "mV".into();
+        o.min = -500.0;
+        o.max = 500.0;
+        o.current = Some(-50.0);
+        o.default_value = Some(-50.0);
+        let (w, r) = (written.clone(), written.clone());
+        o.read = Arc::new(move || Ok(Some(lock(&r).last().copied().unwrap_or(-50.0))));
+        o.write = Some(Arc::new(move |v| {
+            lock(&w).push(v);
+            Ok(())
+        }));
+        o
+    }
+
+    #[test]
+    fn zero_on_an_offset_row_is_zero_millivolts_not_the_start_up_value() {
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hw = model();
+        hw.settings().push(offset_row(&written));
+        assert!(
+            hw.apply("core_off", 0.0),
+            "{:?}",
+            hw.setting("core_off").unwrap().last_error
+        );
+        assert_eq!(
+            *lock(&written),
+            vec![0.0],
+            "0 mV must be written, not the BIOS's -50 mV"
+        );
+        assert_eq!(hw.setting("core_off").unwrap().current, Some(0.0));
+        // Reset to Default still puts back what the BIOS set.
+        assert!(hw.restore_default("core_off"));
+        assert_eq!(*lock(&written), vec![0.0, -50.0]);
+        assert_eq!(hw.restore_all_defaults(), 0);
+    }
+
+    #[test]
+    fn zero_still_restores_on_a_row_that_cannot_be_zero() {
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut s = ratio_row();
+        s.current = Some(50.0);
+        s.default_value = Some(55.0);
+        let w = written.clone();
+        s.write = Some(Arc::new(move |v| {
+            lock(&w).push(v);
+            Ok(())
+        }));
+        let hw = model();
+        hw.settings().push(s);
+        assert!(hw.apply("cpu_ratio", 0.0));
+        assert_eq!(*lock(&written), vec![55.0]);
+    }
+
+    #[test]
+    fn energy_wraps_at_the_cpus_own_unit() {
+        // Raptor Lake: 1/16384 J, so the 32-bit counter wraps at 262144 J.
+        let wrap = 4294967296.0 / 16384.0;
+        assert_eq!(energy_delta(262_000.0, 56.0, wrap), 200.0);
+        assert_eq!(energy_delta(10.0, 30.0, wrap), 20.0);
+        // AMD: 1/65536 J, 65536 J.
+        assert_eq!(energy_delta(65_500.0, 4.0, 65536.0), 40.0);
     }
 
     #[test]
