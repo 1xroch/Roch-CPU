@@ -57,22 +57,31 @@ impl Proxy {
             Err(e) => return Err(format!("Could not start {label}: {e}")),
         };
         let (Some(input), Some(mut output)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill();
+            let _ = child.wait();
             return Err(format!("Could not talk to {label}"));
         };
         let mut hello = [0u8; protocol::HELLO.len()];
         if output.read_exact(&mut hello).is_err() || &hello != protocol::HELLO {
             // No hello at all: pkexec exited without running anything, which is what declining
-            // the prompt looks like.
+            // the prompt looks like. Close both pipe ends before waiting so a helper blocked on
+            // stdin/stdout cannot deadlock.
+            drop(input);
+            drop(output);
             let status = child.wait().ok().and_then(|s| s.code());
             return Err(no_hello_message(label, status));
         }
         let mut version = [0u8; 4];
         if output.read_exact(&mut version).is_err() {
+            drop(input);
+            drop(output);
             let _ = child.wait();
             return Err(format!("{label} stopped before it was ready"));
         }
         let version = u32::from_le_bytes(version);
         if version != protocol::VERSION {
+            drop(input);
+            drop(output);
             let _ = child.kill();
             let _ = child.wait();
             return Err(format!("The helper speaks protocol version {version}, this window {}.", protocol::VERSION));
@@ -83,10 +92,14 @@ impl Proxy {
                 last_error: Mutex::new(None),
             }),
             Ok((_, reason)) => {
+                drop(input);
+                drop(output);
                 let _ = child.wait();
                 Err(String::from_utf8_lossy(&reason).into_owned())
             }
             Err(e) => {
+                drop(input);
+                drop(output);
                 let _ = child.wait();
                 Err(format!("{label} stopped before it was ready: {e}"))
             }

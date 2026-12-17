@@ -17,7 +17,7 @@ anyhow = "1.0.104"
 chrono = "0.4.45"
 
 [target.'cfg(windows)'.dependencies]
-eframe = { version = "0.37.0", default-features = false, features = ["clipboard", "default_fonts", "glow", "persistence"] }
+eframe = { version = "0.37.0", default-features = false, features = ["clipboard", "default_fonts", "glow"] }
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_System_Com",
@@ -46,7 +46,7 @@ windows-sys = { version = "0.61.2", features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-eframe = { version = "0.37.0", default-features = false, features = ["clipboard", "default_fonts", "glow", "persistence", "wayland", "x11"] }
+eframe = { version = "0.37.0", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
 libc = "0.2"
 
 [build-dependencies]
@@ -57,3 +57,4 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 panic = "unwind"
+strip = "symbols"

@@ -400,7 +400,10 @@ pub fn run(path: &Path) -> i32 {
     }
     r.line(format!("Result: {} passed, {} failed, {} notes", r.passed, r.failed, r.noted));
     let _ = std::fs::write(path, &r.text);
-    println!("Written to {}", path.display());
+    {
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), "Written to {}", path.display());
+    }
     if r.failed == 0 { 0 } else { 2 }
 }
 
@@ -444,7 +447,8 @@ fn tests(r: &mut Report, hw: &HardwareModel, cpu: &Arc<IntelCpu>, dimms: &[Arc<D
     r.line("Per-core P ratios (mailbox 0x1D):");
     let ceilings = cpu.read_p_core_ratio_ceilings();
     if ceilings.iter().all(Option::is_some) && p_threads.len() >= 2 {
-        let mut wanted: Vec<i32> = ceilings.iter().map(|c| c.unwrap()).collect();
+        let orig: Vec<i32> = ceilings.iter().map(|c| c.unwrap()).collect();
+        let mut wanted = orig.clone();
         let top = *wanted.iter().max().unwrap();
         wanted.iter_mut().for_each(|w| *w = top.min(54));
         wanted[0] = wanted[0] - 4;
@@ -459,6 +463,9 @@ fn tests(r: &mut Report, hw: &HardwareModel, cpu: &Arc<IntelCpu>, dimms: &[Arc<D
                 );
             }
             Err(e) => r.check("per-core ceilings accepted", false, e.to_string()),
+        }
+        if let Err(e) = cpu.write_p_core_ratio_ceilings(&orig) {
+            r.check("per-core ceilings restored", false, e.to_string());
         }
     } else {
         r.note("per-core P ratios", "ceilings not readable; skipped");
@@ -582,10 +589,11 @@ fn tests(r: &mut Report, hw: &HardwareModel, cpu: &Arc<IntelCpu>, dimms: &[Arc<D
     if core_locked || !fixed_offered {
         r.note("fixed core voltage", hw.setting("core_v").and_then(|s| s.note).unwrap_or_else(|| "not offered; skipped".into()));
     } else if before.vid > 0.5 && target <= 1.35 {
-        let vcore_before = rail(0);
+        let vcore_idx = sio.as_ref().map(|s| s.vcore_index()).unwrap_or(0);
+        let vcore_before = rail(vcore_idx);
         if apply(r, hw, "core_v", target) {
             let after = under_load(cpu, &p_threads, &p_threads);
-            let vcore_after = rail(0);
+            let vcore_after = rail(vcore_idx);
             r.check(
                 "VID under load follows the fixed target",
                 (after.vid - target).abs() <= 0.02,

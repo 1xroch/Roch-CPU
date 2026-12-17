@@ -431,23 +431,27 @@ impl Ddr5Dimm {
         // exactly like an extension at zero: a VDDQ above 1.435 V would then write an extension
         // count into a VDD set-point. Unreadable counts as two phases. Without the extension the
         // VDDQ scale then fails to calibrate when one is in force, and VDDQ writes are refused.
-        let ext_plausible = self.pmic_vendor() == Self::VDDQ_EXTENSION_PMIC && {
+        let (ext_plausible, ext) = if self.pmic_vendor() == Self::VDDQ_EXTENSION_PMIC {
             let pmic = self.pmic_address();
             let single_phase = self
                 .bus
                 .read_byte(pmic, Self::R_PHASE_CONFIG)
                 .is_some_and(|c| c & 0x08 == 0);
-            single_phase
-                && match (
+            if single_phase {
+                match (
                     self.bus.read_byte(pmic, Self::R_VDDQ_EXTENSION_CTRL),
                     self.bus.read_byte(pmic, Self::R_VDDQ_EXTENSION),
                 ) {
-                    (Some(ctrl), Some(r23)) if ctrl & Self::VDDQ_EXTENSION_ENABLE == 0 => r23 == 0,
-                    (Some(_), Some(r23)) => r23 == 0 || r23 != ra,
-                    _ => false,
+                    (Some(ctrl), Some(r23)) if ctrl & Self::VDDQ_EXTENSION_ENABLE == 0 => (r23 == 0, 0.0),
+                    (Some(_), Some(r23)) if r23 == 0 || r23 != ra => (true, r23 as f64 * 0.005),
+                    _ => (false, 0.0),
                 }
+            } else {
+                (false, 0.0)
+            }
+        } else {
+            (false, 0.0)
         };
-        let ext = if ext_plausible { self.read_vddq_extension_v().unwrap_or(0.0) } else { 0.0 };
         let q5 = (decode(rc, 800, 5) + ext - adc_c).abs() <= CALIBRATION_TOLERANCE_V;
         let q10 = (decode(rc, 800, 10) - adc_c).abs() <= CALIBRATION_TOLERANCE_V;
         let mut vddq_step = 0;
@@ -496,15 +500,16 @@ impl Ddr5Dimm {
     }
 
     /// Power draw per rail in mW (VDD, VDDQ, VPP); `None` when not reported. Reads only: the rail
-    /// voltages a current reading needs are the set-points, not ADC samples.
+    /// voltages a current reading needs are the set-points, not ADC samples, and are only read
+    /// when the PMIC reports current mode.
     pub fn read_power_mw(&self) -> (Option<f64>, Option<f64>, Option<f64>) {
         if !self.has_pmic() {
             return (None, None, None);
         }
         let pmic = self.pmic_address();
-        decode_power_mw(
+        decode_power_mw_lazy(
             |reg| self.bus.read_byte(pmic, reg),
-            (self.read_vdd(), self.read_vddq(), self.read_vpp()),
+            || (self.read_vdd(), self.read_vddq(), self.read_vpp()),
         )
     }
 
@@ -549,7 +554,7 @@ impl Ddr5Dimm {
             bail!("{slot_name}: VDD scale not verified against the PMIC ADC; write refused for safety.");
         }
         let ceiling = self.vdd_ceiling_v();
-        if volts < Self::VDD_MIN_V || volts > ceiling {
+        if !volts.is_finite() || volts < Self::VDD_MIN_V || volts > ceiling {
             let msg = format!("VDD must be {:.3}-{ceiling:.3} V. {}", Self::VDD_MIN_V, Self::step_limit_note(step));
             bail!("{}", msg.trim_end());
         }
@@ -593,8 +598,9 @@ impl Ddr5Dimm {
             bail!("{slot_name}: VDDQ scale not verified against the PMIC ADC; write refused for safety.");
         }
         let ceiling = self.vddq_ceiling_v();
-        if volts < Self::VDDQ_MIN_V || volts > ceiling {
-            let msg = format!("VDDQ must be {:.3}-{ceiling:.3} V. {}", Self::VDDQ_MIN_V, Self::step_limit_note(step));
+        if !volts.is_finite() || volts < Self::VDDQ_MIN_V || volts > ceiling {
+            let note = if self.has_vddq_extension() { "" } else { Self::step_limit_note(step) };
+            let msg = format!("VDDQ must be {:.3}-{ceiling:.3} V. {note}", Self::VDDQ_MIN_V);
             bail!("{}", msg.trim_end());
         }
         if self.has_vddq_extension() {
@@ -681,7 +687,8 @@ impl Ddr5Dimm {
         if let Some(m) = self.read_adc_volts(Self::ADC_SWC) {
             if (m - volts).abs() > CALIBRATION_TOLERANCE_V + 0.03 {
                 bail!(
-                    "{}: VDDQ extension accepted but the ADC measures {m:.3} V instead of {volts:.3} V.                      Check the value with another monitoring tool before going further.",
+                    "{}: VDDQ extension accepted but the ADC measures {m:.3} V instead of {volts:.3} V. \
+                     Check the value with another monitoring tool before going further.",
                     self.slot_name
                 );
             }
@@ -694,7 +701,7 @@ impl Ddr5Dimm {
         if !self.vpp_verified() {
             bail!("{slot_name}: VPP scale not verified against the PMIC ADC; write refused for safety.");
         }
-        if volts < Self::VPP_MIN_V || volts > Self::VPP_MAX_V {
+        if !volts.is_finite() || volts < Self::VPP_MIN_V || volts > Self::VPP_MAX_V {
             bail!("VPP must be {:.3}-{:.3} V.", Self::VPP_MIN_V, Self::VPP_MAX_V);
         }
         let v = encode(volts, 1500, 5);
@@ -709,9 +716,17 @@ impl Ddr5Dimm {
 /// eight bits of it, doubled when the rail runs two phases; VDDQ's and VPP's six), which the
 /// voltage turns into power. Reading current-mode counts as 125 mW each made this kit's idle
 /// 3/1/0 into 375 and 125 mW. Unknown mode: nothing, rather than a guess at the unit.
+#[cfg(test)]
 fn decode_power_mw(
     reg: impl Fn(u8) -> Option<u8>,
     volts: (Option<f64>, Option<f64>, Option<f64>),
+) -> (Option<f64>, Option<f64>, Option<f64>) {
+    decode_power_mw_lazy(reg, || volts)
+}
+
+fn decode_power_mw_lazy(
+    reg: impl Fn(u8) -> Option<u8>,
+    volts: impl FnOnce() -> (Option<f64>, Option<f64>, Option<f64>),
 ) -> (Option<f64>, Option<f64>, Option<f64>) {
     let Some(mode) = reg(Ddr5Dimm::R_TELEMETRY_MODE) else {
         return (None, None, None);
@@ -737,6 +752,7 @@ fn decode_power_mw(
     let Some(limits) = reg(Ddr5Dimm::R_CURRENT_LIMIT) else {
         return (None, None, None);
     };
+    let volts = volts();
     let vdd_limit_a = [3.0, 4.0, 5.0, 6.0][((limits >> 6) & 3) as usize];
     let vddq_limit_a = [3.0, 4.0, 5.0, 6.0][((limits >> 2) & 3) as usize];
     let vpp_limit_a = [0.5, 0.75, 1.0, 1.25][(limits & 3) as usize];
@@ -1482,5 +1498,22 @@ mod tests {
         assert_eq!(e, format!("VDD must be 0.800-1.435 V. {}", Ddr5Dimm::step_limit_note(5)));
         assert_eq!(dimm.slot_name(), "DIMMA2");
         assert_eq!(dimm.pmic_address(), 0x49);
+    }
+
+    #[test]
+    fn non_finite_voltages_are_refused_without_touching_pmic() {
+        let bus = FakePmicBus::new(5, 1.410);
+        let dimm = single(&bus);
+        let swa = bus.reg(Ddr5Dimm::R_SWA_VOUT);
+        let swc = bus.reg(Ddr5Dimm::R_SWC_VOUT);
+        let swd = bus.reg(Ddr5Dimm::R_SWD_VOUT);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(dimm.write_vdd(bad).is_err());
+            assert!(dimm.write_vddq(bad).is_err());
+            assert!(dimm.write_vpp(bad).is_err());
+        }
+        assert_eq!(bus.reg(Ddr5Dimm::R_SWA_VOUT), swa);
+        assert_eq!(bus.reg(Ddr5Dimm::R_SWC_VOUT), swc);
+        assert_eq!(bus.reg(Ddr5Dimm::R_SWD_VOUT), swd);
     }
 }

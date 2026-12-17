@@ -312,8 +312,6 @@ fn install_files(user: &str) -> Result<(String, Named), String> {
         }
         (INSTALLED.to_string(), Named::ExistingCopy)
     } else if root_protected(&exe) {
-        // A package's copy: a stale one setup made earlier would only confuse, so it goes.
-        let _ = std::fs::remove_file(INSTALLED);
         (exe.display().to_string(), Named::Package)
     } else {
         let bytes = std::fs::read(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
@@ -329,6 +327,10 @@ fn install_files(user: &str) -> Result<(String, Named), String> {
         0o644,
         false,
     )?;
+    if named == Named::Package {
+        // Remove any stale copy only after the new rule referencing the package binary is in place.
+        let _ = std::fs::remove_file(INSTALLED);
+    }
     Ok((program, named))
 }
 

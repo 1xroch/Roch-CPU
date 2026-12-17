@@ -256,6 +256,10 @@ impl Vdd2Rail {
     /// Walks the rail to `target_volts` one code step at a time, measuring after
     /// every step. Anything that lands off target puts the start-up code back and stops.
     pub fn set_volts(&self, target_volts: f64, log: Option<&dyn Fn(&str)>) -> Result<bool> {
+        if !target_volts.is_finite() {
+            self.set_status("invalid voltage target");
+            return Ok(false);
+        }
         if !self.calibrated() && !self.calibrate(log)? {
             return Ok(false);
         }

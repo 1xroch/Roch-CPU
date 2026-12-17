@@ -38,6 +38,7 @@ enum Event {
     Initialized,
     RowApplied { id: String, ok: bool, ignored: bool },
     RestoreReadback,
+    SlowRefreshed { rows: Vec<Setting> },
     HardwareDone { status: String, error: bool },
 }
 
@@ -107,6 +108,10 @@ pub struct MainWindow {
     row_results: HashMap<String, Instant>,
     /// Hover text for the name and box of each row.
     row_tips: HashMap<String, String>,
+    /// Cached display labels and DIMM-rail classification built once per `build_rows()`.
+    display_names: HashMap<String, String>,
+    dimm_rows: HashSet<String>,
+    rail_sources: HashMap<&'static str, String>,
     /// Why the core target is unavailable, when it is.
     core_detail: Option<String>,
     pawnio_missing: bool,
@@ -118,6 +123,8 @@ pub struct MainWindow {
 
     status: (String, bool),
     applying: bool,
+    applying_flag: Arc<AtomicBool>,
+    close_when_done: bool,
     controls_enabled: bool,
     /// Shared DIMM text typed while an Apply runs: shown (as the .NET box kept it) but never
     /// staged, and dropped when the Apply finishes.
@@ -183,6 +190,9 @@ impl MainWindow {
             labels: HashMap::new(),
             row_results: HashMap::new(),
             row_tips: HashMap::new(),
+            display_names: HashMap::new(),
+            dimm_rows: HashSet::new(),
+            rail_sources: HashMap::new(),
             core_detail: None,
             pawnio_missing: false,
             link: None,
@@ -192,6 +202,8 @@ impl MainWindow {
             has_memory_section: false,
             status: (String::new(), false),
             applying: false,
+            applying_flag: Arc::new(AtomicBool::new(false)),
+            close_when_done: false,
             controls_enabled: true,
             typed_while_applying: HashMap::new(),
             apply_enabled: false,
@@ -280,7 +292,7 @@ impl MainWindow {
     fn on_load_begin(&mut self) {
         let dir = std::env::current_exe()
             .ok()
-            .and_then(|p| p.parent().map(|d| format!("{}\\", d.display())))
+            .and_then(|p| p.parent().map(|d| format!("{}{}", d.display(), std::path::MAIN_SEPARATOR)))
             .unwrap_or_default();
         self.append_log(&format!("{APP_NAME} {APP_VERSION} starting from {dir}"));
         self.phase = Phase::Initializing;
@@ -370,6 +382,9 @@ impl MainWindow {
         self.labels.clear();
         self.row_results.clear();
         self.row_tips.clear();
+        self.display_names.clear();
+        self.dimm_rows.clear();
+        self.rail_sources.clear();
         self.pending_memory.clear();
         self.has_memory_section = false;
         self.core_detail = None;
@@ -377,7 +392,7 @@ impl MainWindow {
         let mut link = MemoryVoltageLink::new(&self.settings, &self.model.memory_grids());
         link.set_synced(synced);
         self.link = Some(link);
-        self.pawnio_missing = !self.is_preview() && self.model.is_amd() && !self.model.pawnio_installed();
+        self.pawnio_missing = cfg!(windows) && !self.is_preview() && self.model.is_amd() && !self.model.pawnio_installed();
 
         let settings = self.settings.clone();
         let mut last: Option<SettingGroup> = None;
@@ -397,6 +412,15 @@ impl MainWindow {
             }
             self.sections.last_mut().unwrap().ids.push(s.id.clone());
             self.rows.push(s.id.clone());
+            self.display_names.insert(s.id.clone(), text::display_name(s));
+            if let Some(rail) = MemoryVoltageLink::try_get_rail(s) {
+                self.dimm_rows.insert(s.id.clone());
+                for &known in &RAILS {
+                    if rail == known {
+                        self.rail_sources.entry(known).or_insert_with(|| s.id.clone());
+                    }
+                }
+            }
 
             let tip = text::row_tip(s);
             let mut label = RowLabel {
@@ -465,12 +489,22 @@ impl MainWindow {
                     self.show_readback_texts();
                     self.reset_labels();
                 }
+                Event::SlowRefreshed { rows } => {
+                    if !self.applying {
+                        self.apply_slow_refresh(rows);
+                    }
+                }
                 Event::HardwareDone { status, error } => {
                     self.set_status(status, error);
                     self.set_controls_enabled(true);
                     self.typed_while_applying.clear();
                     self.applying = false;
+                    self.applying_flag.store(false, Ordering::SeqCst);
                     self.last_tick = Some(Instant::now());
+                    if self.close_when_done {
+                        self.close_when_done = false;
+                        self.ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
                 }
             }
         }
@@ -498,47 +532,92 @@ impl MainWindow {
         if self.model.intel().is_none() {
             return;
         }
-        let live = self.model.read_live();
-        self.header.live = Some(text::live_line(&live));
-        self.refresh_bclk();
-        self.settings = self.model.settings();
+        self.apply_bclk_reading();
 
-        // Existing rail reads continue at the same rate; a staged writable request stays intact.
-        let board: Vec<Setting> = self.settings.iter().filter(|s| s.group == SettingGroup::Board && s.available).cloned().collect();
-        for s in board {
-            let Some(shown) = self.drafts.get(&s.id).cloned() else { continue };
-            if !self.rows.contains(&s.id) {
+        // Collect board and untouched voltage rows to re-read off the UI thread so slow Super I/O
+        // or Linux helper round-trips never stall rendering.
+        let mut ids: Vec<String> = Vec::new();
+        for s in &self.settings {
+            if !s.available || !self.rows.contains(&s.id) {
                 continue;
             }
-            let untouched = self.focused != Some(BoxKey::Row(s.id.clone())) && shown == s.current_text();
-            self.model.refresh(&s.id);
-            let fresh = self.model.setting(&s.id).unwrap_or(s);
-            if fresh.read_only() || untouched {
-                self.drafts.insert(fresh.id.clone(), fresh.current_text());
+            match s.group {
+                SettingGroup::Board => {
+                    if self.drafts.contains_key(&s.id) {
+                        ids.push(s.id.clone());
+                    }
+                }
+                SettingGroup::Voltages => {
+                    if self.focused == Some(BoxKey::Row(s.id.clone())) {
+                        continue;
+                    }
+                    let shown = self.drafts.get(&s.id).map(String::as_str).unwrap_or("");
+                    if shown == s.current_text() || self.is_untouched_core_placeholder(s, shown) {
+                        ids.push(s.id.clone());
+                    }
+                }
+                _ => {}
             }
-            self.store_snapshot(fresh);
         }
+        if !self.bclk_busy.swap(true, Ordering::SeqCst) {
+            let (model, busy, applying, tx, ctx) = (
+                self.model.clone(),
+                self.bclk_busy.clone(),
+                self.applying_flag.clone(),
+                self.tx.clone(),
+                self.ctx.clone(),
+            );
+            std::thread::spawn(move || {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if !applying.load(Ordering::SeqCst) {
+                        model.measure_bclk();
+                    }
+                    let mut refreshed = Vec::with_capacity(ids.len());
+                    for id in &ids {
+                        if applying.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        model.refresh(id);
+                        if let Some(fresh) = model.setting(id) {
+                            refreshed.push(fresh);
+                        }
+                    }
+                    if !applying.load(Ordering::SeqCst) {
+                        let _ = tx.send(Event::SlowRefreshed { rows: refreshed });
+                    }
+                }));
+                busy.store(false, Ordering::SeqCst);
+                ctx.request_repaint();
+            });
+        }
+    }
 
-        // The mailbox voltage rows were read once at start-up and then never again, so a single
-        // read that came back wrong - one was seen reporting a domain as Auto that was in fact
-        // holding an override - stayed on screen for the life of the process. Re-read them, but
-        // only where the box still shows what was last read: anything the user has typed is
-        // theirs until they apply or revert it.
-        let voltages: Vec<Setting> = self.settings.iter().filter(|s| s.group == SettingGroup::Voltages && s.available).cloned().collect();
-        for s in voltages {
-            if !self.rows.contains(&s.id) || self.focused == Some(BoxKey::Row(s.id.clone())) {
-                continue;
-            }
-            let shown = self.drafts.get(&s.id).cloned().unwrap_or_default();
-            let was = s.current_text();
-            if shown != was && !self.is_untouched_core_placeholder(&s, &shown) {
-                continue;
-            }
-            self.model.refresh(&s.id);
-            let fresh = self.model.setting(&s.id).unwrap_or(s);
-            let display = self.core_display_text(&fresh);
-            if shown != display {
-                self.drafts.insert(fresh.id.clone(), display);
+    fn apply_slow_refresh(&mut self, rows: Vec<Setting>) {
+        self.apply_bclk_reading();
+        for fresh in rows {
+            let Some(old) = self.setting(&fresh.id).cloned() else { continue };
+            let is_focused = self.focused == Some(BoxKey::Row(fresh.id.clone()));
+            match fresh.group {
+                SettingGroup::Board => {
+                    if let Some(shown) = self.drafts.get(&fresh.id).cloned() {
+                        let untouched = !is_focused && shown == old.current_text();
+                        if fresh.read_only() || untouched {
+                            self.drafts.insert(fresh.id.clone(), fresh.current_text());
+                        }
+                    }
+                }
+                SettingGroup::Voltages => {
+                    if !is_focused {
+                        let shown = self.drafts.get(&fresh.id).cloned().unwrap_or_default();
+                        if shown == old.current_text() || self.is_untouched_core_placeholder(&old, &shown) {
+                            let display = self.core_display_text(&fresh);
+                            if shown != display {
+                                self.drafts.insert(fresh.id.clone(), display);
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
             self.store_snapshot(fresh);
         }
@@ -563,6 +642,10 @@ impl MainWindow {
                 ctx.request_repaint();
             });
         }
+        self.apply_bclk_reading();
+    }
+
+    fn apply_bclk_reading(&mut self) {
         if let Some(lb) = self.model.last_bclk() {
             // The measurement wanders by a few hundredths of a MHz every refresh (99.96, 100.02...),
             // which made the box change on its own. Show a new reading only when it moves by more
@@ -583,24 +666,12 @@ impl MainWindow {
         }
     }
 
-    /// AMD: measured base clock, and what the CPU is drawing against each power limit.
+    /// AMD: measured base clock.
     fn amd_tick(&mut self) {
         if self.is_preview() {
             return;
         }
         self.refresh_bclk();
-        for id in self.rows.clone() {
-            let Some(s) = self.setting(&id).cloned() else { continue };
-            let Some(live) = s.live.clone() else { continue };
-            if self.row_results.get(&id).is_some_and(|shown| shown.elapsed() < RESULT_HOLD) {
-                continue;
-            }
-            let now = live();
-            if let Some(l) = self.labels.get_mut(&id) {
-                l.text = text::live_text(&s, now);
-                l.tone = if s.read_only() { Tone::Muted } else { Tone::Text };
-            }
-        }
     }
 
     // ------------------------------------------------------------------ apply
@@ -644,6 +715,7 @@ impl MainWindow {
             return;
         }
         self.applying = true;
+        self.applying_flag.store(true, Ordering::SeqCst);
         self.last_tick = None;
         self.set_controls_enabled(false);
         self.set_status(busy_text, false);
@@ -848,11 +920,7 @@ impl MainWindow {
 
     // ------------------------------------------------------------------ DIMM linking
     fn rail_source(&self, rail: &str) -> Option<String> {
-        self.rows
-            .iter()
-            .filter_map(|id| self.setting(id))
-            .find(|s| MemoryVoltageLink::try_get_rail(s).as_deref() == Some(rail))
-            .map(|s| s.id.clone())
+        self.rail_sources.get(rail).cloned()
     }
 
     /// What the shared editor of a rail shows and whether it can be edited.
@@ -1211,8 +1279,7 @@ impl MainWindow {
                     pawnio_note_ui(ui);
                 }
                 for id in &ids {
-                    let is_dimm = self.setting(id).is_some_and(|s| MemoryVoltageLink::try_get_rail(s).is_some());
-                    if is_dimm && synced {
+                    if synced && self.dimm_rows.contains(id) {
                         continue;
                     }
                     self.row_ui(ui, id);
@@ -1226,15 +1293,15 @@ impl MainWindow {
         let Some(s) = self.setting(id).cloned() else { return };
         let unavailable_core = s.id == "core_v" && !s.available;
         let width = ui.available_width();
-        let name = text::display_name(&s);
-        let name_h = theme::text_height(ui, &name, theme::base(), 175.0);
-        let height = (name_h + 7.0).max(26.0);
+        let name = self.display_names.get(id).cloned().unwrap_or_else(|| text::display_name(&s));
+        let name_galley = ui.painter().layout(name, theme::base(), theme::text(), 175.0);
+        let height = (name_galley.size().y + 7.0).max(26.0);
         let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
         let x = rect.min.x;
 
         // name
         let name_rect = Rect::from_min_size(rect.min, vec2(180.0, height));
-        theme::paint_text(ui, pos2(x + 6.0, rect.min.y + 4.0), Align2::LEFT_TOP, &name, theme::base(), theme::text(), Some(175.0));
+        ui.painter().galley(pos2(x + 6.0, rect.min.y + 4.0), name_galley, theme::text());
         let tip = self.row_tips.get(id).cloned();
         let name_resp = ui.interact(name_rect, Id::unique(("row-name", id)), Sense::hover());
         if let Some(t) = &tip {
@@ -1261,7 +1328,7 @@ impl MainWindow {
         if let Some(t) = &tip {
             response.on_hover_text(t.as_str());
         }
-        if MemoryVoltageLink::try_get_rail(&s).is_some() {
+        if self.dimm_rows.contains(id) {
             if changed && !self.applying && self.synced() {
                 self.pending_memory.insert(id.to_string());
             }
@@ -1557,9 +1624,10 @@ impl eframe::App for MainWindow {
         }
 
         // Disposing the driver mid-apply could leave the base clock on an intermediate value with
-        // nothing left to put it back. An apply is short; ask again in a moment.
+        // nothing left to put it back. Defer the close until HardwareDone arrives.
         if ctx.input(|i| i.viewport().close_requested()) && self.applying {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.close_when_done = true;
             self.set_status("Still applying - closing once it finishes.", false);
         }
 

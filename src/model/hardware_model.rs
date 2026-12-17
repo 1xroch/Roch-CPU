@@ -634,6 +634,7 @@ impl HardwareModel {
             let captured = control.capture_baseline()?;
             let status = control.status();
             if captured {
+                *lock(&self.ctx.last_bclk) = Some(control.baseline_mhz());
                 let _ = self.bclk_control.set(Arc::new(control));
             }
             self.emit(&format!("Clock generator: {status}"));
@@ -935,8 +936,12 @@ impl HardwareModel {
                 // e.g. a fixed 1.189 V SA to adaptive voltage - which hard-froze the Z790 MPOWER
                 // with overclocked DDR5. Put back the start-up override; Auto only if it was Auto.
                 let startup_override = c.mailbox().read_domain(domain).ok().filter(|d| d.override_mode).map(|d| d.target_volts);
+                let msi_startup = core_voltage.as_ref().and_then(|reg| reg.verified_baseline()).and_then(|b| b.target_volts());
                 s.restore_default = Some(Arc::new(move || match (&dcv, domain == OcMailbox::DOMAIN_CORE) {
-                    (Some(reg), true) => clear_msi_core_override(reg, dc.mailbox()),
+                    (Some(reg), true) => match msi_startup {
+                        Some(v) => write_msi_core_override(reg, dc.mailbox(), v),
+                        None => clear_msi_core_override(reg, dc.mailbox()),
+                    },
                     _ => dc.mailbox().set_override(domain, startup_override.unwrap_or(0.0)),
                 }));
             }
@@ -1214,8 +1219,10 @@ impl HardwareModel {
         let smu_layout_known = amd.smu().table_readable() && amd.smu().layout().is_some();
         let table_note = if smu_layout_known {
             " Read back from the SMU power table through PawnIO."
-        } else {
+        } else if cfg!(windows) {
             " The SMU has no message that reports the limit in force and, without PawnIO, its power table cannot be read, so the row starts as Auto (whatever the BIOS set) and then shows what was written here."
+        } else {
+            " The SMU has no message that reports the limit in force on Linux, so the row starts as Auto (whatever the BIOS set) and then shows what was written here."
         };
         let stock = self.stock_limits();
         let stock_note = |v: Option<f64>, unit: &str| match v {
@@ -1622,13 +1629,19 @@ impl HardwareModel {
             if dimm.vddq_verified() {
                 let d = dimm.clone();
                 s.write = Some(Arc::new(move |v| d.write_vddq(v)));
-                s.limit_note = Some(Ddr5Dimm::step_limit_note(dimm.vddq_step_mv()).to_string());
+                if !dimm.has_vddq_extension() {
+                    s.limit_note = Some(Ddr5Dimm::step_limit_note(dimm.vddq_step_mv()).to_string());
+                }
             }
             s.note = Some(format!(
                 "VDDQ set-point (PMIC SWC rail), register step {}.{}{}",
                 if dimm.vddq_verified() { format!("{} mV", dimm.vddq_step_mv()) } else { "unknown".into() },
                 if dimm.vddq_verified() { "" } else { unverified },
-                if dimm.vddq_verified() && dimm.vddq_step_mv() == 5 { format!(" {}", Ddr5Dimm::step_limit_note(5)) } else { String::new() }
+                if dimm.vddq_verified() && dimm.vddq_step_mv() == 5 && !dimm.has_vddq_extension() {
+                    format!(" {}", Ddr5Dimm::step_limit_note(5))
+                } else {
+                    String::new()
+                }
             ));
             s.available = dimm.has_pmic();
             rows.push(s);
@@ -1678,7 +1691,7 @@ impl HardwareModel {
             if capture_defaults {
                 row.default_value = match (&core_baseline, row.id.as_str()) {
                     (Some(b), "core_v") => b.target_volts(),
-                    _ => row.current,
+                    _ => row.default_value.or(row.current),
                 };
             }
         }
@@ -1828,7 +1841,8 @@ impl HardwareModel {
                 self.refresh_row(s);
                 if s.require_read_back {
                     if let Some(expected) = s.default_value {
-                        if s.current != Some(expected) {
+                        let retained = s.current.is_some_and(|actual| (actual - expected).abs() <= half_step);
+                        if !retained {
                             let msg = format!(
                                 "reset could not be verified (expected {}, read {}).",
                                 s.format(expected),
@@ -1873,26 +1887,33 @@ impl HardwareModel {
                 self.emit(&format!("{}: MSI regulator and Intel mailbox both read back {} V.", s.name, s.current_text()));
             }
             let asus = self.asus_control();
-            if let (true, Some(a)) = (s.id == "core_v", &asus) {
+            let asus_core = s.id == "core_v" && asus.as_ref().is_some_and(|a| a.baseline_svid().is_some());
+            let asus_sa = s.id == "sa_v" && asus.as_ref().is_some_and(|a| a.baseline_sa().is_some());
+            let asus_ecore = s.id == "ecore_v" && asus.as_ref().is_some_and(|a| a.baseline_l2().is_some());
+            let asus_ring = s.id == "ring_v" && asus.as_ref().is_some_and(|a| a.baseline_ring().is_some());
+            if asus_core {
+                let a = asus.as_ref().unwrap();
                 self.core_voltage_ignored.store(false, Ordering::SeqCst);
+                let measured = a.read_vcore().ok().map_or_else(|| "unavailable".into(), |v| format!("{v:.3} V"));
                 self.emit(&format!(
-                    "ASUS Manual SVID target {} V retained; ASUS measured Vcore {:.3} V. Measured rail and requested target are different quantities; load-line behavior affects the rail.",
+                    "ASUS Manual SVID target {} V retained; ASUS measured Vcore {measured}. Measured rail and requested target are different quantities; load-line behavior affects the rail.",
                     s.current_text(),
-                    a.read_vcore()?
                 ));
-            } else if let (true, Some(a)) = (matches!(s.id.as_str(), "sa_v" | "ecore_v"), &asus) {
-                let id = if s.id == "sa_v" { AsusBoardControl::SA_ID } else { AsusBoardControl::L2_ID };
+            } else if asus_sa || asus_ecore {
+                let a = asus.as_ref().unwrap();
+                let id = if asus_sa { AsusBoardControl::SA_ID } else { AsusBoardControl::L2_ID };
+                let measured = a.read_rail_voltage(id).ok().map_or_else(|| "unavailable".into(), |v| format!("{v:.3} V"));
                 self.emit(&format!(
-                    "ASUS {} target {} V retained; board sensor {:.3} V.",
+                    "ASUS {} target {} V retained; board sensor {measured}.",
                     s.name,
                     s.current_text(),
-                    a.read_rail_voltage(id)?
                 ));
-            } else if let (true, Some(a)) = (s.id == "ring_v", &asus) {
+            } else if asus_ring {
+                let a = asus.as_ref().unwrap();
+                let measured = a.read_vcore().ok().map_or_else(|| "unavailable".into(), |v| format!("{v:.3} V"));
                 self.emit(&format!(
-                    "ASUS Cache SVID target {} V retained. Shared Vcore sensor {:.3} V; this is not a separate ring-voltage measurement.",
+                    "ASUS Cache SVID target {} V retained. Shared Vcore sensor {measured}; this is not a separate ring-voltage measurement.",
                     s.current_text(),
-                    a.read_vcore()?
                 ));
             } else if verify && self.verify_against_rail(s, setting_before, vid_before, rail_before) == Some(false) {
                 return Ok(fail(s, "request read back; Vcore response could not be verified (see Log).".into()));
@@ -1904,7 +1925,7 @@ impl HardwareModel {
             if intel
                 && s.group == SettingGroup::Voltages
                 && !verify
-                && !(asus.is_some() && matches!(s.id.as_str(), "sa_v" | "ecore_v" | "ring_v"))
+                && !(asus_sa || asus_ecore || asus_ring)
             {
                 self.emit(&format!("{}: register readback verified; actual rail voltage is unverified on this board.", s.name));
             }
@@ -2343,5 +2364,34 @@ mod tests {
         let hw = model();
         hw.settings().push(s);
         assert_eq!(hw.restore_all_defaults(), 1, "Reset suppressed failure");
+    }
+
+    #[test]
+    fn refresh_all_preserves_prepopulated_baseline_defaults() {
+        let mut s = Setting::new("bclk", "Base Clock", SettingGroup::Clocks);
+        s.default_value = Some(100.0);
+        s.available = true;
+        s.read = Arc::new(|| Ok(None));
+        let hw = model();
+        hw.settings().push(s);
+        hw.refresh_all(true);
+        assert_eq!(hw.setting("bclk").unwrap().default_value, Some(100.0));
+    }
+
+    #[test]
+    fn restore_readback_accepts_half_step_rounding() {
+        let mut s = Setting::new("vr_sa", "VCCSA", SettingGroup::Board);
+        s.decimals = 3;
+        s.min = 0.6;
+        s.max = 1.6;
+        s.current = Some(1.250);
+        s.default_value = Some(1.200);
+        s.require_read_back = true;
+        s.write = Some(Arc::new(|_| Ok(())));
+        s.restore_default = Some(Arc::new(|| Ok(())));
+        s.read = Arc::new(|| Ok(Some(1.2004)));
+        let hw = model();
+        hw.settings().push(s);
+        assert!(hw.restore_default("vr_sa"));
     }
 }

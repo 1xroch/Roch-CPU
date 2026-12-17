@@ -102,8 +102,10 @@ impl PerCoreDialog {
         match r {
             Ok(()) => {
                 self.fill();
-                self.status = format!("Read back at {}; live clocks depend on CPU limits.", text::clock());
-                self.status_tone = Tone::Text;
+                if self.status_tone != Tone::Danger {
+                    self.status = format!("Read back at {}; live clocks depend on CPU limits.", text::clock());
+                    self.status_tone = Tone::Text;
+                }
             }
             Err(e) => {
                 self.status = e.to_string();

@@ -1,6 +1,6 @@
 //! AMD Zen family CPU (Ryzen desktop and mobile) through MSRs, CPUID and the SMU.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Result, bail};
 
@@ -51,6 +51,7 @@ pub struct AmdCpu {
     smu: AmdSmu,
     /// P0 multiplier from MSR 0xC0010064: what the TSC ticks at, for the BCLK measurement.
     base_ratio: i32,
+    rapl_energy_unit: OnceLock<f64>,
 }
 
 // SMN
@@ -147,6 +148,7 @@ impl AmdCpu {
             topology_note: topo.note,
             smu,
             base_ratio,
+            rapl_energy_unit: OnceLock::new(),
         })
     }
 
@@ -472,8 +474,14 @@ impl AmdCpu {
 
     /// Package energy in joules, and the energy the 32-bit counter wraps at (2^32 energy units).
     pub fn read_package_energy(&self) -> Result<(f64, f64)> {
-        let Some(u) = self.drv.read_msr(Self::MSR_RAPL_POWER_UNIT, 0) else { bail!("RDMSR 0xC0010299 failed.") };
-        let unit = 1.0 / (1u64 << ((u >> 8) & 0x1F)) as f64;
+        let unit = if let Some(&u) = self.rapl_energy_unit.get() {
+            u
+        } else {
+            let Some(u) = self.drv.read_msr(Self::MSR_RAPL_POWER_UNIT, 0) else { bail!("RDMSR 0xC0010299 failed.") };
+            let energy_unit = 1.0 / (1u64 << ((u >> 8) & 0x1F)) as f64;
+            let _ = self.rapl_energy_unit.set(energy_unit);
+            energy_unit
+        };
         let Some(e) = self.drv.read_msr(Self::MSR_PKG_ENERGY_STATUS, 0) else { bail!("RDMSR 0xC001029B failed.") };
         Ok(((e & 0xFFFF_FFFF) as f64 * unit, 4294967296.0 * unit))
     }
@@ -482,7 +490,7 @@ impl AmdCpu {
     /// Tctl from the thermal monitor block, in degrees C (with the range-select offset applied).
     pub fn read_temperature(&self) -> Option<f64> {
         let v = self.smu.read_smn(THM_CUR_TEMP)?;
-        Some(Self::tctl_from_raw(&self.brand_string, v))
+        (v != 0xFFFF_FFFF).then(|| Self::tctl_from_raw(&self.brand_string, v))
     }
 
     fn tctl_from_raw(brand: &str, v: u32) -> f64 {
@@ -522,12 +530,16 @@ impl AmdCpu {
     }
 
     fn vid_from_raw(svi3: bool, v: u32) -> Option<f64> {
+        if v == 0xFFFF_FFFF {
+            return None;
+        }
         if svi3 {
             let vid = (v >> 6) & 0x1FF;
             return if vid == 0 { None } else { Some(round_digits(0.245 + vid as f64 * 0.005, 3)) };
         }
         let vid2 = v >> 24;
-        if vid2 == 0 { None } else { Some(round_digits(1.55 - vid2 as f64 * 0.00625, 3)) }
+        // SVI2 codes 0xF8..=0xFF are power-off / rail-disabled encodings (would otherwise decode <= 0 V).
+        if vid2 == 0 || vid2 >= 0xF8 { None } else { Some(round_digits(1.55 - vid2 as f64 * 0.00625, 3)) }
     }
 }
 
@@ -743,5 +755,14 @@ mod tests {
         assert_eq!(cores.len(), 12);
         assert_eq!(cores[6], vec![12, 13]);
         assert_eq!(threads_by_core("no cpus here", 2), None);
+    }
+
+    #[test]
+    fn vid_rejects_unmapped_and_svi2_power_off_codes() {
+        assert_eq!(AmdCpu::vid_from_raw(true, 0xFFFF_FFFF), None);
+        assert_eq!(AmdCpu::vid_from_raw(false, 0xFFFF_FFFF), None);
+        assert_eq!(AmdCpu::vid_from_raw(false, 0xF800_0000), None);
+        assert_eq!(AmdCpu::vid_from_raw(false, 0xFE00_0000), None);
+        assert!(AmdCpu::vid_from_raw(false, 0x2000_0000).is_some());
     }
 }

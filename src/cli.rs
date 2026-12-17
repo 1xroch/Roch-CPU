@@ -21,7 +21,7 @@ use crate::hw::intel_cpu::IntelCpu;
 use crate::hw::native::{self, app_dir};
 use crate::hw::oc_mailbox::{OcMailbox, VfDomainSettings};
 use crate::hw::smbus_i801::SmbusI801;
-use crate::hw::super_io::{NamedMutex, SuperIo};
+use crate::hw::super_io::NamedMutex;
 use crate::model::hardware_model::{HardwareModel, energy_delta};
 
 /// `println!` that never panics. Rust's `println!` panics when stdout is a pipe whose reader has
@@ -70,7 +70,7 @@ fn append_file(path: &Path, text: &str) {
 }
 
 fn parse_f64(s: &str) -> Option<f64> {
-    s.trim().parse::<f64>().ok()
+    s.trim().parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 fn parse_u32(s: &str) -> Option<u32> {
@@ -246,7 +246,7 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
         let _ = std::fs::write(args.get(1).map(String::as_str).unwrap_or("smb.bin"), &out);
-        let vcore = hw.super_io().and_then(|s| s.read_voltage(SuperIo::RAIL_VCORE));
+        let vcore = hw.super_io().and_then(|s| s.read_voltage(s.vcore_index()));
         out!(
             "dumped {} addresses x 256 regs; Vcore {} V",
             addrs.len(),
@@ -629,17 +629,24 @@ fn vcore_test(report_path: &Path) -> i32 {
     let load = Load::start(p_core_count(&cpu));
 
     let r: anyhow::Result<()> = (|| {
+        let vcore_idx = sio.vcore_index();
         let measure = || -> anyhow::Result<(f64, f64)> {
             native::sleep_ms(600);
-            let (mut vid_sum, mut vc_sum, mut c) = (0.0, 0.0, 0);
+            let (mut vid_sum, mut vc_sum, mut c, mut vc_c) = (0.0, 0.0, 0, 0);
             for _ in 0..8 {
                 let (_, vid) = cpu.read_perf_status(cpu.first_p_thread())?;
                 vid_sum += vid;
-                vc_sum += sio.read_voltage(SuperIo::RAIL_VCORE).unwrap_or(0.0);
+                if let Some(v) = sio.read_voltage(vcore_idx) {
+                    vc_sum += v;
+                    vc_c += 1;
+                }
                 c += 1;
                 native::sleep_ms(60);
             }
-            Ok((vid_sum / c as f64, vc_sum / c as f64))
+            if vc_c == 0 {
+                anyhow::bail!("Super I/O Vcore channel {vcore_idx} returned no readings.");
+            }
+            Ok((vid_sum / c as f64, vc_sum / vc_c as f64))
         };
 
         let m0 = measure()?;
@@ -1111,7 +1118,9 @@ fn smn_dump(start: &str, count: i32) -> i32 {
         return 1;
     };
     for i in 0..count.max(0) as u32 {
-        let a = a0 + i * 4;
+        let Some(a) = i.checked_mul(4).and_then(|off| a0.checked_add(off)) else {
+            break;
+        };
         let line = match amd.smu().read_smn(a) {
             Some(v) => {
                 let (svi3, svi2) = ((v >> 6) & 0x1FF, v >> 24);

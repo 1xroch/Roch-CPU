@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Once, OnceLock};
 
 use anyhow::Result;
 use eframe::egui::{
@@ -158,10 +158,12 @@ pub fn base() -> FontId {
     FontId::new(SIZE, FontFamily::Monospace)
 }
 pub fn bold() -> FontId {
-    FontId::new(SIZE, FontFamily::Name("bold".into()))
+    static BOLD: OnceLock<FontFamily> = OnceLock::new();
+    FontId::new(SIZE, BOLD.get_or_init(|| FontFamily::Name("bold".into())).clone())
 }
 pub fn glyph(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("glyph".into()))
+    static GLYPH: OnceLock<FontFamily> = OnceLock::new();
+    FontId::new(size, GLYPH.get_or_init(|| FontFamily::Name("glyph".into())).clone())
 }
 
 #[cfg(windows)]

@@ -36,6 +36,8 @@ pub fn paint(painter: &Painter, bounds: Rect, color: Color32) {
     // The crescent is concave, so it is filled as a strip between the outer arc (top tip to
     // bottom tip) and the inner arc walked back the same way; both arcs share their end points.
     let mut mesh = Mesh::default();
+    mesh.vertices.reserve((STEPS + 1) * 2);
+    mesh.indices.reserve(STEPS * 6);
     for i in 0..=STEPS {
         mesh.colored_vertex(at(pts[i]), color);
         // Inner arc index STEPS + j walks bottom (j = 0, shared with outer[STEPS]) to top.
@@ -48,7 +50,11 @@ pub fn paint(painter: &Painter, bounds: Rect, color: Color32) {
     }
     painter.add(Shape::mesh(mesh));
     // A hairline outline in the same colour gives the filled mesh an anti-aliased edge.
-    painter.add(Shape::closed_line(pts.iter().map(|p| at(*p)).collect(), Stroke::new(0.6, color)));
+    let mut outline = Vec::with_capacity(pts.len());
+    for p in pts {
+        outline.push(at(*p));
+    }
+    painter.add(Shape::closed_line(outline, Stroke::new(0.6, color)));
 }
 
 #[cfg(test)]

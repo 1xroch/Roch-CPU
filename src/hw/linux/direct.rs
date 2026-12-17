@@ -278,7 +278,9 @@ unsafe fn port_out(port: u16, width: u8, value: u32) {
 /// Register access through the kernel's own interfaces, in this process.
 pub struct Direct {
     msr: Mutex<HashMap<u32, File>>,
-    i2c: Mutex<HashMap<u32, File>>,
+    i2c: Mutex<HashMap<u32, (File, String)>>,
+    pci_host_bridge: Mutex<Option<File>>,
+    board_name: String,
     /// Port sequences are short; one lock keeps two threads from interleaving single accesses,
     /// and holds what the client's Super I/O configuration writes may do.
     io: Mutex<ConfigWrites>,
@@ -317,6 +319,8 @@ impl Direct {
         let d = Direct {
             msr: Mutex::new(HashMap::new()),
             i2c: Mutex::new(HashMap::new()),
+            pci_host_bridge: Mutex::new(None),
+            board_name: std::fs::read_to_string("/sys/class/dmi/id/board_name").unwrap_or_default().trim().to_owned(),
             io: Mutex::new(ConfigWrites::default()),
             ports: policy_for_this_machine(),
             last_error: Mutex::new(None),
@@ -400,6 +404,23 @@ impl Direct {
         if device > 31 || function > 7 || offset > 0xFFC {
             bail!("PCI address out of range");
         }
+        let aligned = (offset & !3) as u64;
+        if (bus, device, function) == (0, 0, 0) {
+            let mut slot = lock(&self.pci_host_bridge);
+            if slot.is_none() {
+                match OpenOptions::new().read(true).write(true).open(Self::pci_path(0, 0, 0, "config")) {
+                    Ok(f) => *slot = Some(f),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(e) => bail!("PCI 00:00.0: {e}"),
+                }
+            }
+            let mut buf = [0u8; 4];
+            return match slot.as_ref().unwrap().read_exact_at(&mut buf, aligned) {
+                Ok(()) => Ok(Some(u32::from_le_bytes(buf))),
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(Some(0xFFFF_FFFF)),
+                Err(e) => bail!("PCI 00:00.0 +0x{offset:X}: {e}"),
+            };
+        }
         let power = std::fs::read_to_string(Self::pci_path(bus, device, function, "power_state")).unwrap_or_default();
         if power.trim() == "D3cold" {
             return Ok(None);
@@ -410,7 +431,7 @@ impl Direct {
             Err(e) => bail!("PCI {bus:02x}:{device:02x}.{function}: {e}"),
         };
         let mut buf = [0u8; 4];
-        match file.read_exact_at(&mut buf, (offset & !3) as u64) {
+        match file.read_exact_at(&mut buf, aligned) {
             Ok(()) => Ok(Some(u32::from_le_bytes(buf))),
             // Past the end of the space the kernel exposes (256 bytes for legacy functions).
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(Some(0xFFFF_FFFF)),
@@ -422,8 +443,17 @@ impl Direct {
         if !pci_write_is_allowed(bus, device, function, offset) {
             bail!("PCI configuration write to {bus:02x}:{device:02x}.{function} +0x{offset:X} refused.");
         }
+        let aligned = (offset & !3) as u64;
+        if (bus, device, function) == (0, 0, 0) {
+            let mut slot = lock(&self.pci_host_bridge);
+            if slot.is_none() {
+                *slot = Some(OpenOptions::new().read(true).write(true).open(Self::pci_path(0, 0, 0, "config"))?);
+            }
+            slot.as_ref().unwrap().write_all_at(&value.to_le_bytes(), aligned)?;
+            return Ok(());
+        }
         let file = OpenOptions::new().write(true).open(Self::pci_path(bus, device, function, "config"))?;
-        file.write_all_at(&value.to_le_bytes(), (offset & !3) as u64)?;
+        file.write_all_at(&value.to_le_bytes(), aligned)?;
         Ok(())
     }
 
@@ -435,20 +465,28 @@ impl Direct {
     }
 
     pub fn smbus(&self, adapter: u32, address: u8, transfer: KernelSmbus) -> Result<u16> {
-        let adapter_name = std::fs::read_to_string(format!("/sys/bus/i2c/devices/i2c-{adapter}/name")).unwrap_or_default();
-        let board = std::fs::read_to_string("/sys/class/dmi/id/board_name").unwrap_or_default();
-        let pch_smbus = adapter_name.starts_with("SMBus ");
-        if !(pch_smbus && smbus_is_allowed(address, transfer) || vr_is_allowed(board.trim(), adapter_name.trim(), address, transfer)) {
-            bail!("SMBus {transfer:?} at 0x{address:02X} on i2c-{adapter} is outside the allowlist; refused.");
-        }
         let mut files = lock(&self.i2c);
-        let fd = match files.entry(adapter) {
+        let (file, adapter_name) = match files.entry(adapter) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
-                e.insert(OpenOptions::new().read(true).write(true).open(format!("/dev/i2c-{adapter}"))?)
+                let name = std::fs::read_to_string(format!("/sys/bus/i2c/devices/i2c-{adapter}/name")).unwrap_or_default();
+                let pch_smbus = name.starts_with("SMBus ");
+                if !(pch_smbus && smbus_is_allowed(address, transfer)
+                    || vr_is_allowed(&self.board_name, name.trim(), address, transfer))
+                {
+                    bail!("SMBus {transfer:?} at 0x{address:02X} on i2c-{adapter} is outside the allowlist; refused.");
+                }
+                let f = OpenOptions::new().read(true).write(true).open(format!("/dev/i2c-{adapter}"))?;
+                e.insert((f, name))
             }
+        };
+        let pch_smbus = adapter_name.starts_with("SMBus ");
+        if !(pch_smbus && smbus_is_allowed(address, transfer)
+            || vr_is_allowed(&self.board_name, adapter_name.trim(), address, transfer))
+        {
+            bail!("SMBus {transfer:?} at 0x{address:02X} on i2c-{adapter} is outside the allowlist; refused.");
         }
-        .as_raw_fd();
+        let fd = file.as_raw_fd();
         // SAFETY: an fd we own; FORCE because the spd5118 driver may own the hub addresses, and
         // every transfer still goes through the adapter's lock.
         if unsafe { libc::ioctl(fd, I2C_SLAVE_FORCE, address as libc::c_ulong) } != 0 {

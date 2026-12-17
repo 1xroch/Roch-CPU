@@ -112,6 +112,8 @@ pub struct IntelCpu {
     logical_cpus: Vec<LogicalCpu>,
     /// E-core clusters, worked out once on first use (CPUID on each E-core; never changes).
     e_clusters: OnceLock<Vec<Vec<i32>>>,
+    /// MSR_RAPL_POWER_UNIT (0x606), invariant across a boot.
+    rapl_power_unit: OnceLock<u64>,
     p_core_count: i32,
     e_core_count: i32,
     first_p_thread: i32,
@@ -223,6 +225,7 @@ impl IntelCpu {
             hypervisor_present,
             logical_cpus,
             e_clusters: OnceLock::new(),
+            rapl_power_unit: OnceLock::new(),
             p_core_count,
             e_core_count,
             first_p_thread,
@@ -255,6 +258,7 @@ impl IntelCpu {
             hypervisor_present: false,
             logical_cpus: Vec::new(),
             e_clusters: OnceLock::new(),
+            rapl_power_unit: OnceLock::new(),
             p_core_count: 0,
             e_core_count: 0,
             first_p_thread: 0,
@@ -541,12 +545,29 @@ impl IntelCpu {
         }
         let top = ratios.iter().copied().max().unwrap_or(0);
         let (table, _) = self.read_e_core_turbo_table()?;
-        if table.iter().any(|&r| r > 0 && r != top) {
+        let ceilings_before: Vec<(i32, Option<i32>)> = clusters
+            .iter()
+            .map(|cl| (cl[0], OcMailbox::new(self.drv.clone(), cl[0]).read_core_ratio_ceiling()))
+            .collect();
+        let table_changed = table.iter().any(|&r| r > 0 && r != top);
+        if table_changed {
             let raised: Vec<i32> = table.iter().map(|&r| if r == 0 { 0 } else { top }).collect();
             self.write_e_core_turbo_table(&raised)?;
         }
+        let mut applied = 0usize;
         for (cl, r) in clusters.iter().zip(ratios) {
-            OcMailbox::new(self.drv.clone(), cl[0]).set_core_ratio_ceiling(*r)?;
+            if let Err(e) = OcMailbox::new(self.drv.clone(), cl[0]).set_core_ratio_ceiling(*r) {
+                for &(cpu, prev) in &ceilings_before[..applied] {
+                    if let Some(prev) = prev {
+                        let _ = OcMailbox::new(self.drv.clone(), cpu).set_core_ratio_ceiling(prev);
+                    }
+                }
+                if table_changed {
+                    let _ = self.write_e_core_turbo_table(&table);
+                }
+                return Err(e);
+            }
+            applied += 1;
         }
         Ok(())
     }
@@ -569,12 +590,27 @@ impl IntelCpu {
             bail!("Every P-core needs a ratio between 8 and 120.");
         }
         let top = ratios.iter().copied().max().unwrap_or(0);
+        let table_before = self.read_p_core_turbo_table().ok().map(|(t, _)| t);
+        let ceilings_before: Vec<(i32, Option<i32>)> = threads
+            .iter()
+            .map(|&t| (t, OcMailbox::new(self.drv.clone(), t).read_core_ratio_ceiling()))
+            .collect();
         // The table, domain 0 and every core's ceiling go to the highest per-core value first
         // (always: skipping it when the table already matched left a lower domain-0 ratio, set by
         // another tool, capping every core), then each core is set to its own value.
         self.write_p_core_turbo_table(&[top; 8])?;
         for (t, r) in threads.iter().zip(ratios) {
-            OcMailbox::new(self.drv.clone(), *t).set_core_ratio_ceiling(*r)?;
+            if let Err(e) = OcMailbox::new(self.drv.clone(), *t).set_core_ratio_ceiling(*r) {
+                if let Some(prev_table) = &table_before {
+                    let _ = self.write_p_core_turbo_table(prev_table);
+                }
+                for &(cpu, prev) in &ceilings_before {
+                    if let Some(prev) = prev {
+                        let _ = OcMailbox::new(self.drv.clone(), cpu).set_core_ratio_ceiling(prev);
+                    }
+                }
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -808,11 +844,12 @@ impl IntelCpu {
         Ok((((v >> 8) & 0xFF) as i32, ((v >> 32) & 0xFFFF) as f64 / 8192.0))
     }
 
-    /// Highest current ratio across P-core threads.
+    /// Highest current ratio across physical P-cores (one logical thread per core; HT siblings
+    /// share the same core clock).
     pub fn read_max_current_p_ratio(&self) -> i32 {
         let mut max = 0;
-        for c in self.logical_cpus.iter().filter(|c| c.is_p_core) {
-            if let Some(v) = self.drv.read_msr(Self::MSR_IA32_PERF_STATUS, c.index) {
+        for cpu in self.p_core_threads() {
+            if let Some(v) = self.drv.read_msr(Self::MSR_IA32_PERF_STATUS, cpu) {
                 max = max.max(((v >> 8) & 0xFF) as i32);
             }
         }
@@ -841,8 +878,17 @@ impl IntelCpu {
     }
 
     // ------------------------------------------------------------- power limits
-    pub fn power_unit(&self) -> Result<f64> {
+    fn rapl_power_unit_raw(&self) -> Result<u64> {
+        if let Some(&u) = self.rapl_power_unit.get() {
+            return Ok(u);
+        }
         let u = self.read_or_throw(Self::MSR_RAPL_POWER_UNIT, self.first_p_thread)?;
+        let _ = self.rapl_power_unit.set(u);
+        Ok(u)
+    }
+
+    pub fn power_unit(&self) -> Result<f64> {
+        let u = self.rapl_power_unit_raw()?;
         Ok(1.0 / (1i32 << (u & 0xF)) as f64)
     }
 
@@ -881,7 +927,7 @@ impl IntelCpu {
     /// Package energy in joules, and the energy the 32-bit counter wraps at: 2^32 of this CPU's
     /// own unit (262144 J at Raptor Lake's 1/16384 J), not AMD's 65536 J.
     pub fn read_package_energy(&self) -> Result<(f64, f64)> {
-        let u = self.read_or_throw(Self::MSR_RAPL_POWER_UNIT, self.first_p_thread)?;
+        let u = self.rapl_power_unit_raw()?;
         let energy_unit = 1.0 / (1u64 << ((u >> 8) & 0x1F)) as f64;
         let e = self.read_or_throw(Self::MSR_PKG_ENERGY_STATUS, self.first_p_thread)?;
         Ok((

@@ -381,6 +381,10 @@ impl BclkController {
     /// Walks the clock to `target_mhz` in small steps, measuring each one. Any
     /// step that does not land where it was aimed puts the start-up block back and stops.
     pub fn set_bclk(&self, target_mhz: f64, log: Option<&dyn Fn(&str)>) -> Result<bool> {
+        if !target_mhz.is_finite() {
+            self.set_status("invalid base clock target");
+            return Ok(false);
+        }
         let clamped = Self::clamp(target_mhz);
         if (clamped - target_mhz).abs() > 0.0005 {
             if let Some(log) = log {

@@ -1,5 +1,6 @@
 //! The log in its own window, like the Roch GPU "Log" button. Hidden rather than closed.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, IconData, Pos2, Sense, Vec2, ViewportBuilder, ViewportId, vec2};
@@ -11,12 +12,18 @@ use super::theme;
 #[derive(Default)]
 pub struct LogBuffer {
     text: Mutex<String>,
+    version: AtomicU64,
 }
 
 impl LogBuffer {
     pub fn append(&self, message: &str) {
         let line = format_line(&text::clock(), message);
         self.text.lock().unwrap_or_else(|e| e.into_inner()).push_str(&line);
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
     }
 
     pub fn text(&self) -> String {
@@ -38,6 +45,8 @@ pub struct LogWindow {
     pub position: Option<Pos2>,
     /// The size the user last gave it; reopening keeps it, as hiding the .NET form did.
     size: Option<Vec2>,
+    cached_version: Option<u64>,
+    cached_text: String,
     theme_sent: theme::TitleTheme,
 }
 
@@ -46,6 +55,11 @@ impl LogWindow {
         if !self.open {
             self.theme_sent = theme::TitleTheme::default();
             return;
+        }
+        let ver = log.version();
+        if self.cached_version != Some(ver) {
+            self.cached_text = log.text();
+            self.cached_version = Some(ver);
         }
         let mut builder = ViewportBuilder::default()
             .with_title(format!("{APP_NAME} - Log"))
@@ -57,6 +71,7 @@ impl LogWindow {
         }
         let theme_sent = &mut self.theme_sent;
         let size = &mut self.size;
+        let content = self.cached_text.as_str();
         let close = ctx.show_viewport_immediate(ViewportId::from_hash_of(VIEWPORT), builder, |ui, _class| {
             theme_sent.sync(ui.ctx());
             if let Some(r) = ui.input(|i| i.viewport().inner_rect) {
@@ -67,10 +82,9 @@ impl LogWindow {
             let inner = rect.shrink(8.0);
             let copy_rect = egui::Rect::from_min_max(egui::pos2(inner.min.x, inner.max.y - 28.0), inner.max);
             let text_rect = egui::Rect::from_min_max(inner.min, egui::pos2(inner.max.x, copy_rect.min.y));
-            let content = log.text();
             ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-                    let mut view: &str = content.as_str();
+                    let mut view: &str = content;
                     ui.add(
                         egui::TextEdit::multiline(&mut view)
                             .font(theme::base())

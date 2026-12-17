@@ -839,14 +839,16 @@ impl AmdSmu {
     /// Limits take milliwatts / milliamperes. Mobile SMUs want the MP1 variant first.
     fn set_limit(&self, name: &str, rsmu_msg: u32, mp1_msg: u32, value: f64) -> Result<()> {
         let raw = round_even(value * 1000.0) as u32;
-        let mut st = if self.messages.is_apu && mp1_msg != 0 {
-            self.send_mp1(mp1_msg, &mut args(&[raw]))
+        let st = if self.messages.is_apu && mp1_msg != 0 {
+            let s = self.send_mp1(mp1_msg, &mut args(&[raw]));
+            if s != SmuStatus::Ok && rsmu_msg != 0 {
+                self.send_rsmu(rsmu_msg, &mut args(&[raw]))
+            } else {
+                s
+            }
         } else {
-            SmuStatus::NotImplemented
+            self.send_either(rsmu_msg, mp1_msg, raw)
         };
-        if st != SmuStatus::Ok {
-            st = self.send_either(rsmu_msg, mp1_msg, raw);
-        }
         if st != SmuStatus::Ok {
             return Self::throw(name, st);
         }
@@ -1239,11 +1241,18 @@ impl AmdSmu {
 
     /// `Buffer.BlockCopy` of the module's longs into `min(size / 4, longs * 2)` floats.
     fn floats_from_raw(raw: &[i64], table_size: i32) -> Vec<f32> {
-        let count = ((table_size / 4) as usize).min(raw.len() * 2);
-        let bytes: Vec<u8> = raw.iter().flat_map(|v| v.to_le_bytes()).collect();
-        (0..count)
-            .map(|i| f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()))
-            .collect()
+        let count = ((table_size.max(0) / 4) as usize).min(raw.len() * 2);
+        let mut out = Vec::with_capacity(count);
+        for &v in raw {
+            let u = v as u64;
+            if out.len() < count {
+                out.push(f32::from_bits(u as u32));
+            }
+            if out.len() < count {
+                out.push(f32::from_bits((u >> 32) as u32));
+            }
+        }
+        out
     }
 
     fn field(s: &State, index: i32) -> Option<f32> {

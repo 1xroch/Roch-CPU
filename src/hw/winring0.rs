@@ -9,9 +9,10 @@ use std::sync::Mutex;
 use anyhow::{Result, anyhow, bail};
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Services::{
-    CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW,
-    SC_HANDLE, SC_MANAGER_ALL_ACCESS, SERVICE_ALL_ACCESS, SERVICE_CONTROL_STOP, SERVICE_DEMAND_START,
-    SERVICE_ERROR_NORMAL, SERVICE_KERNEL_DRIVER, SERVICE_STATUS, StartServiceW,
+    ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW,
+    OpenServiceW, SC_HANDLE, SC_MANAGER_ALL_ACCESS, SERVICE_ALL_ACCESS, SERVICE_CONTROL_STOP,
+    SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, SERVICE_KERNEL_DRIVER, SERVICE_NO_CHANGE, SERVICE_STATUS,
+    StartServiceW,
 };
 
 use super::native::{self, OwnedHandle, lock, wide};
@@ -162,20 +163,48 @@ impl WinRing0Driver {
                 std::ptr::null(),
             )
         };
-        let svc = if created.is_null() {
+        let (svc, existing) = if created.is_null() {
             let err = native::last_error();
             if err == native::ERROR_SERVICE_EXISTS || err == native::ERROR_SERVICE_MARKED_FOR_DELETE {
-                open_service(&scm)
-                    .ok_or_else(|| anyhow!("OpenService failed. {}", native::last_error_message()))?
+                let svc = open_service(&scm)
+                    .ok_or_else(|| anyhow!("OpenService failed. {}", native::last_error_message()))?;
+                (svc, true)
             } else {
                 bail!("CreateService failed for the WinRing0 driver. {}", native::win32_message(err));
             }
         } else {
             *lock(&self.installed_by_us) = true;
-            Scm(created)
+            (Scm(created), false)
         };
 
-        if unsafe { StartServiceW(svc.0, 0, std::ptr::null()) } == 0 {
+        let mut started = unsafe { StartServiceW(svc.0, 0, std::ptr::null()) } != 0;
+        if !started && existing {
+            let err = native::last_error();
+            // If Roch CPU was moved to a different folder after an earlier crash left a stopped
+            // RochCpuRing0 service pointing at the old path, update the binary path and retry.
+            const ERROR_FILE_NOT_FOUND: u32 = 2;
+            const ERROR_PATH_NOT_FOUND: u32 = 3;
+            if matches!(err, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)
+                && unsafe {
+                    ChangeServiceConfigW(
+                        svc.0,
+                        SERVICE_NO_CHANGE,
+                        SERVICE_NO_CHANGE,
+                        SERVICE_NO_CHANGE,
+                        bin.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                    )
+                } != 0
+            {
+                started = unsafe { StartServiceW(svc.0, 0, std::ptr::null()) } != 0;
+            }
+        }
+        if !started {
             let err = native::last_error();
             if err != native::ERROR_SERVICE_ALREADY_RUNNING {
                 let msg = format!(
@@ -190,6 +219,9 @@ impl WinRing0Driver {
                 }
                 bail!(msg);
             }
+        } else if existing && native::is_only_instance() {
+            // Leftover stopped RochCpuRing0 service from a crashed prior run: adopt it so exit cleans up.
+            *lock(&self.installed_by_us) = true;
         }
         Ok(())
     }

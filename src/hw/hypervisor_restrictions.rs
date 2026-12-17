@@ -51,6 +51,10 @@ pub fn read_current_boot() -> (Vec<RestrictedMsrAccess>, String) {
 pub fn parse(xml: &str, boot_utc: DateTime<Utc>) -> Option<RestrictedMsrAccess> {
     // XElement.Parse: malformed XML (XmlException) is "no event".
     let root = xml::parse(xml).ok()?;
+    parse_element(&root, boot_utc)
+}
+
+fn parse_element(root: &xml::Element, boot_utc: DateTime<Utc>) -> Option<RestrictedMsrAccess> {
     let system = root.element(EVENT_NS, "System");
     if system.and_then(|s| s.element(EVENT_NS, "EventID")).map(|e| e.value()).as_deref() != Some("12550")
         || system.and_then(|s| s.element(EVENT_NS, "Provider")).and_then(|p| p.attribute("Name"))
@@ -153,7 +157,7 @@ mod event_log {
     };
     use windows::core::{HSTRING, PCWSTR};
 
-    use super::{EVENT_NS, LOG_NAME, RestrictedMsrAccess, parse, parse_utc, xml};
+    use super::{EVENT_NS, LOG_NAME, RestrictedMsrAccess, parse_element, parse_utc, xml};
 
     const INFINITE: u32 = 0xFFFF_FFFF;
 
@@ -194,20 +198,17 @@ mod event_log {
             }
             let record = Handle(EVT_HANDLE(events[0]));
             let xml_text = render_xml(&record)?;
+            let Ok(root) = xml::parse(&xml_text) else { continue };
             // record.TimeCreated (the System/TimeCreated value of the same record).
-            let created = xml::parse(&xml_text)
-                .ok()
-                .and_then(|root| {
-                    root.element(EVENT_NS, "System")
-                        .and_then(|s| s.element(EVENT_NS, "TimeCreated"))
-                        .and_then(|t| t.attribute("SystemTime"))
-                        .map(|s| s.to_string())
-                })
-                .and_then(|s| parse_utc(&s));
+            let created = root
+                .element(EVENT_NS, "System")
+                .and_then(|s| s.element(EVENT_NS, "TimeCreated"))
+                .and_then(|t| t.attribute("SystemTime"))
+                .and_then(parse_utc);
             if created.is_some_and(|t| t < boot) {
                 break;
             }
-            if let Some(access) = parse(&xml_text, boot) {
+            if let Some(access) = parse_element(&root, boot) {
                 found.push(access);
             }
         }

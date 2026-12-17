@@ -102,15 +102,20 @@ pub fn work_area_at(_x: i32, _y: i32) -> Option<(i32, i32, i32, i32)> {
     None
 }
 
-/// Opens a URL with the desktop's handler. Errors are ignored.
+/// Opens a URL with the desktop's handler. Errors are ignored; the child is reaped in the background.
 #[cfg(not(windows))]
 pub fn open_url(url: &str) {
-    let _ = std::process::Command::new("xdg-open")
+    if let Ok(mut child) = std::process::Command::new("xdg-open")
         .arg(url)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn();
+        .spawn()
+    {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
 }
 
 /// `--confirm-dialog <warning|question> <caption> <text>`: a small window with the text and

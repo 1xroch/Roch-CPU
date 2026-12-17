@@ -2,9 +2,11 @@
 //! core, in counts (one count is roughly 3 to 5 mV). Negative undervolts. The core numbering
 //! follows the SMU's physical map (CCD, core-in-CCD), which is what the BIOS shows too.
 
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::Arc;
+use std::time::Duration;
 
-use eframe::egui::{self, Align2, Id, IconData, Rect, Ui, ViewportBuilder, ViewportId, pos2, vec2};
+use eframe::egui::{self, Align2, Id, IconData, Rect, Sense, Ui, ViewportBuilder, ViewportId, pos2, vec2};
 
 use super::model::{AmdInfo, CoreInfo, UiModel};
 use super::text;
@@ -12,6 +14,7 @@ use super::theme::{self, Tone};
 
 pub const VIEWPORT: &str = "roch-cpu-curve-optimizer";
 const ROW_HEIGHT: f32 = 30.0;
+const MAX_DIALOG_HEIGHT: f32 = 680.0;
 
 struct Row {
     core: CoreInfo,
@@ -20,12 +23,23 @@ struct Row {
     tone: Tone,
 }
 
+enum WorkerOutcome {
+    Filled { readings: Vec<Option<i32>> },
+    Applied {
+        row_updates: Vec<(String, Tone, Option<Option<i32>>)>,
+        ok: usize,
+        failed: usize,
+    },
+}
+
 pub struct CurveOptimizerDialog {
     model: Arc<dyn UiModel>,
     amd: AmdInfo,
     rows: Vec<Row>,
     status: String,
     status_tone: Tone,
+    pending: Option<Receiver<WorkerOutcome>>,
+    name_width: Option<f32>,
     theme_sent: theme::TitleTheme,
     /// Centred on the main window when opened (`CenterParent`).
     pub position: Option<egui::Pos2>,
@@ -39,14 +53,25 @@ impl CurveOptimizerDialog {
             .into_iter()
             .map(|core| Row { status: core.location.clone(), core, text: String::new(), tone: Tone::Text })
             .collect();
-        let mut d = Self { model, amd, rows, status: String::new(), status_tone: Tone::Text, theme_sent: theme::TitleTheme::default(), position: None };
+        let mut d = Self {
+            model,
+            amd,
+            rows,
+            status: String::new(),
+            status_tone: Tone::Text,
+            pending: None,
+            name_width: None,
+            theme_sent: theme::TitleTheme::default(),
+            position: None,
+        };
         d.fill();
         d
     }
 
     pub fn size(&self) -> egui::Vec2 {
         let cols = self.columns();
-        vec2(if cols == 2 { 620.0 } else { 440.0 }, 100.0 + ROW_HEIGHT * self.per_column() as f32)
+        let height = (100.0 + ROW_HEIGHT * self.per_column() as f32).min(MAX_DIALOG_HEIGHT);
+        vec2(if cols == 2 { 620.0 } else { 440.0 }, height)
     }
 
     fn columns(&self) -> usize {
@@ -57,10 +82,10 @@ impl CurveOptimizerDialog {
         self.rows.len().div_ceil(self.columns()).max(1)
     }
 
-    fn fill(&mut self) {
+    fn apply_fill_readings(&mut self, readings: Vec<Option<i32>>) {
         let mut unread = 0;
-        for row in &mut self.rows {
-            match self.model.read_curve_optimizer(&row.core) {
+        for (row, reading) in self.rows.iter_mut().zip(readings) {
+            match reading {
                 Some(v) => row.text = v.to_string(),
                 None => {
                     unread += 1;
@@ -74,43 +99,103 @@ impl CurveOptimizerDialog {
         self.status = text::co_fill_status(unread, self.amd.has_curve_optimizer_readback);
     }
 
-    fn apply(&mut self) {
-        let range = self.amd.co_range;
-        let (mut ok, mut failed) = (0, 0);
-        for row in &mut self.rows {
-            let margin = match text::validate_margin(&row.text, range) {
+    fn fill(&mut self) {
+        let readings: Vec<Option<i32>> = self.rows.iter().map(|r| self.model.read_curve_optimizer(&r.core)).collect();
+        self.apply_fill_readings(readings);
+    }
+
+    fn start_fill(&mut self) {
+        if self.pending.is_some() {
+            return;
+        }
+        let cores: Vec<CoreInfo> = self.rows.iter().map(|r| r.core.clone()).collect();
+        let model = self.model.clone();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let readings = cores.iter().map(|c| model.read_curve_optimizer(c)).collect();
+            let _ = tx.send(WorkerOutcome::Filled { readings });
+        });
+        self.pending = Some(rx);
+        self.status = "Refreshing...".into();
+        self.status_tone = Tone::Text;
+    }
+
+    fn run_apply_work(
+        model: &dyn UiModel,
+        amd: AmdInfo,
+        inputs: Vec<(CoreInfo, String)>,
+    ) -> WorkerOutcome {
+        let range = amd.co_range;
+        let (mut ok, mut failed) = (0usize, 0usize);
+        let mut row_updates = Vec::with_capacity(inputs.len());
+        for (core, text_val) in &inputs {
+            let margin = match text::validate_margin(text_val, range) {
                 Ok(m) => m,
                 Err(e) => {
-                    row.status = e;
-                    row.tone = Tone::Danger;
+                    row_updates.push((e, Tone::Danger, None));
                     failed += 1;
                     continue;
                 }
             };
-            match self.model.apply_curve_optimizer(&row.core, margin) {
+            match model.apply_curve_optimizer(core, margin) {
                 Ok(()) => {
-                    row.status = row.core.location.clone();
-                    row.tone = Tone::Text;
+                    let readback = amd.has_curve_optimizer_readback.then(|| model.read_curve_optimizer(core));
+                    row_updates.push((core.location.clone(), Tone::Text, readback));
                     ok += 1;
                 }
                 Err(e) => {
-                    row.status = e.to_string();
-                    row.tone = Tone::Danger;
+                    let readback = amd.has_curve_optimizer_readback.then(|| model.read_curve_optimizer(core));
+                    row_updates.push((e.to_string(), Tone::Danger, readback));
                     failed += 1;
                 }
             }
         }
-        // Re-read first: `fill` writes its own status line, which used to replace this one, so a
-        // failed apply showed as a plain "read back from the SMU".
-        if self.amd.has_curve_optimizer_readback {
-            self.fill();
+        WorkerOutcome::Applied { row_updates, ok, failed }
+    }
+
+    fn finish_apply(&mut self, outcome: WorkerOutcome) {
+        match outcome {
+            WorkerOutcome::Filled { readings } => self.apply_fill_readings(readings),
+            WorkerOutcome::Applied { row_updates, ok, failed } => {
+                for (row, (status, tone, readback)) in self.rows.iter_mut().zip(row_updates) {
+                    row.status = status;
+                    row.tone = tone;
+                    if let Some(Some(v)) = readback {
+                        row.text = v.to_string();
+                    }
+                }
+                self.status = if failed == 0 {
+                    format!("Applied {ok} core(s) at {}.", text::clock())
+                } else {
+                    format!("{ok} applied, {failed} failed.")
+                };
+                self.status_tone = if failed == 0 { Tone::Text } else { Tone::Danger };
+            }
         }
-        self.status = if failed == 0 {
-            format!("Applied {ok} core(s) at {}.", text::clock())
-        } else {
-            format!("{ok} applied, {failed} failed.")
-        };
-        self.status_tone = if failed == 0 { Tone::Text } else { Tone::Danger };
+    }
+
+    #[cfg(test)]
+    fn apply(&mut self) {
+        let inputs: Vec<(CoreInfo, String)> = self.rows.iter().map(|r| (r.core.clone(), r.text.clone())).collect();
+        let outcome = Self::run_apply_work(self.model.as_ref(), self.amd, inputs);
+        self.finish_apply(outcome);
+    }
+
+    fn start_apply(&mut self) {
+        if self.pending.is_some() {
+            return;
+        }
+        let inputs: Vec<(CoreInfo, String)> = self.rows.iter().map(|r| (r.core.clone(), r.text.clone())).collect();
+        let model = self.model.clone();
+        let amd = self.amd;
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let outcome = Self::run_apply_work(model.as_ref(), amd, inputs);
+            let _ = tx.send(outcome);
+        });
+        self.pending = Some(rx);
+        self.status = "Applying...".into();
+        self.status_tone = Tone::Text;
     }
 
     /// Shows the dialog; returns false once it has been closed.
@@ -135,29 +220,53 @@ impl CurveOptimizerDialog {
     }
 
     fn contents(&mut self, ui: &mut Ui) {
+        if let Some(rx) = &self.pending {
+            match rx.try_recv() {
+                Ok(outcome) => {
+                    self.pending = None;
+                    self.finish_apply(outcome);
+                }
+                Err(TryRecvError::Empty) => ui.ctx().request_repaint_after(Duration::from_millis(50)),
+                Err(TryRecvError::Disconnected) => {
+                    self.pending = None;
+                    self.status = "Operation stopped unexpectedly.".into();
+                    self.status_tone = Tone::Danger;
+                }
+            }
+        }
+        let idle = self.pending.is_none();
         let full = ui.max_rect();
         ui.painter().rect_filled(full, 0.0, theme::bg());
         let inner = full.shrink(14.0);
         let cols = self.columns();
         let per_col = self.per_column();
-        let col_width = inner.width() / cols as f32;
-        let name_width = self
-            .rows
-            .iter()
-            .map(|r| ui.painter().layout_no_wrap(r.core.label.clone(), theme::base(), theme::text()).size().x)
-            .fold(0.0, f32::max);
-        for (i, row) in self.rows.iter_mut().enumerate() {
-            let (col, line) = (i / per_col, i % per_col);
-            let x = inner.min.x + col as f32 * col_width;
-            let y = inner.min.y + line as f32 * ROW_HEIGHT;
-            theme::paint_text(ui, pos2(x, y + 6.0), Align2::LEFT_TOP, &row.core.label, theme::base(), theme::text(), None);
-            let box_rect = Rect::from_min_size(pos2(x + col_width - 12.0 - 64.0, y + 2.0), vec2(64.0, 24.0));
-            let status_rect = Rect::from_min_max(pos2(x + name_width + 8.0, y), pos2(box_rect.min.x - 8.0, y + 26.0));
-            theme::paint_truncated(ui, status_rect, false, &row.status, theme::base(), row.tone.color());
-            theme::value_box(ui, box_rect, Id::unique(("co", row.core.index)), &mut row.text, true, false, theme::accent());
-        }
+        let name_width = *self.name_width.get_or_insert_with(|| {
+            self.rows
+                .iter()
+                .map(|r| ui.painter().layout_no_wrap(r.core.label.clone(), theme::base(), theme::text()).size().x)
+                .fold(0.0, f32::max)
+        });
 
         let buttons_top = inner.max.y - 30.0;
+        let list_rect = Rect::from_min_max(inner.min, pos2(inner.max.x, (buttons_top - 30.0).max(inner.min.y + ROW_HEIGHT)));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                let grid_h = ROW_HEIGHT * per_col as f32;
+                let (grid_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), grid_h), Sense::hover());
+                let col_width = grid_rect.width() / cols as f32;
+                for (i, row) in self.rows.iter_mut().enumerate() {
+                    let (col, line) = (i / per_col, i % per_col);
+                    let x = grid_rect.min.x + col as f32 * col_width;
+                    let y = grid_rect.min.y + line as f32 * ROW_HEIGHT;
+                    theme::paint_text(ui, pos2(x, y + 6.0), Align2::LEFT_TOP, &row.core.label, theme::base(), theme::text(), None);
+                    let box_rect = Rect::from_min_size(pos2(x + col_width - 12.0 - 64.0, y + 2.0), vec2(64.0, 24.0));
+                    let status_rect = Rect::from_min_max(pos2(x + name_width + 8.0, y), pos2(box_rect.min.x - 8.0, y + 26.0));
+                    theme::paint_truncated(ui, status_rect, false, &row.status, theme::base(), row.tone.color());
+                    theme::value_box(ui, box_rect, Id::unique(("co", row.core.index)), &mut row.text, idle, false, theme::accent());
+                }
+            });
+        });
+
         theme::paint_text(
             ui,
             pos2(inner.min.x, buttons_top - 24.0),
@@ -170,11 +279,11 @@ impl CurveOptimizerDialog {
         // Right to left: Apply, then Refresh.
         let apply = Rect::from_min_size(pos2(inner.max.x - 90.0, buttons_top), vec2(90.0, 30.0));
         let refresh = Rect::from_min_size(pos2(apply.min.x - 4.0 - 80.0, buttons_top), vec2(80.0, 30.0));
-        if theme::button_at(ui, apply, "Apply", true, true, theme::bold()).clicked() {
-            self.apply();
+        if theme::button_at(ui, apply, "Apply", true, idle, theme::bold()).clicked() {
+            self.start_apply();
         }
-        if theme::button_at(ui, refresh, "Refresh", false, true, theme::base()).clicked() {
-            self.fill();
+        if theme::button_at(ui, refresh, "Refresh", false, idle, theme::base()).clicked() {
+            self.start_fill();
         }
     }
 }

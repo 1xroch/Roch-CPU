@@ -145,8 +145,11 @@ impl BclkMeter {
         if !self.is_available() {
             bail!("{}", self.status);
         }
+        if sample_ms <= 0 {
+            bail!("sample_ms must be positive.");
+        }
         let mask: u32 = if self.timer_32bit { 0xFFFFFFFF } else { 0xFFFFFF };
-        let target_ticks = (PM_TIMER_HZ * sample_ms as f64 / 1000.0) as u32;
+        let target_ticks = ((PM_TIMER_HZ * sample_ms as f64 / 1000.0) as u32).max(1);
         native::run_on_cpu(cpu, || -> Result<f64> {
             let _priority = HighestPriority::enter();
             // Warm up the driver path so the first sample is not slower than the last one.
@@ -154,27 +157,35 @@ impl BclkMeter {
                 self.read_pm_timer()?;
             }
 
-            // Bracket every port read with rdtsc and use the midpoint, so IOCTL latency cancels out.
+            // Bracket the start and end port reads with rdtsc and use the midpoint, so IOCTL
+            // latency cancels out. Invariant TSC and the ACPI PM timer both advance while the
+            // thread sleeps, avoiding tens of thousands of driver IOCTLs at high priority.
             let mut a = rdtsc();
             let p0 = self.read_pm_timer()?;
             let mut b = rdtsc();
             let t0 = a.wrapping_add(b.wrapping_sub(a) / 2);
+            let guard = Instant::now();
+            std::thread::sleep(std::time::Duration::from_millis(sample_ms.min(2000) as u64));
             let mut p1;
             let mut t1;
-            let guard = Instant::now();
             loop {
                 a = rdtsc();
                 p1 = self.read_pm_timer()?;
                 b = rdtsc();
                 t1 = a.wrapping_add(b.wrapping_sub(a) / 2);
-                if guard.elapsed().as_millis() as i64 > sample_ms as i64 * 5 + 200 {
-                    bail!("ACPI PM timer did not advance.");
-                }
                 if (p1.wrapping_sub(p0) & mask) >= target_ticks {
                     break;
                 }
+                if guard.elapsed().as_millis() as i64 > sample_ms as i64 * 5 + 200 {
+                    bail!("ACPI PM timer did not advance.");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            let seconds = (p1.wrapping_sub(p0) & mask) as f64 / PM_TIMER_HZ;
+            let elapsed_ticks = p1.wrapping_sub(p0) & mask;
+            if elapsed_ticks == 0 {
+                bail!("ACPI PM timer did not advance.");
+            }
+            let seconds = elapsed_ticks as f64 / PM_TIMER_HZ;
             Ok(t1.wrapping_sub(t0) as f64 / seconds)
         })?
     }
@@ -252,22 +263,25 @@ impl BclkMeter {
     /// multiplier is the true BCLK. The counter only advances while the core is unhalted, hence
     /// the busy loop.
     pub fn measure_bclk_from_cycles(&self, cpu_index: i32, sample_ms: i32) -> Result<Option<f64>> {
-        if !self.is_available() {
+        if !self.is_available() || sample_ms <= 0 {
             return Ok(None);
         }
         if let Some(remote) = self.drv.measure_bclk_from_cycles(cpu_index, sample_ms) {
             return remote;
         }
         let mask: u32 = if self.timer_32bit { 0xFFFFFFFF } else { 0xFFFFFF };
-        let target_ticks = (PM_TIMER_HZ * sample_ms as f64 / 1000.0) as u32;
+        let target_ticks = ((PM_TIMER_HZ * sample_ms as f64 / 1000.0) as u32).max(1);
         native::run_on_cpu(cpu_index, || -> Result<Option<f64>> {
             let Some(ctrl_old) = self.drv.read_msr(IA32_FIXED_CTR_CTRL, -1) else { return Ok(None) };
             let Some(global_old) = self.drv.read_msr(IA32_PERF_GLOBAL_CTRL, -1) else { return Ok(None) };
             let priority = HighestPriority::enter();
             let result = (|| -> Result<Option<f64>> {
                 // fixed counter 1 = CPU_CLK_UNHALTED.CORE; bits 7:4 are its control, OS+USR = 0x3
-                self.drv.write_msr(IA32_FIXED_CTR_CTRL, (ctrl_old & !0xF0u64) | 0x30u64, -1);
-                self.drv.write_msr(IA32_PERF_GLOBAL_CTRL, global_old | (1u64 << 33), -1);
+                if !self.drv.write_msr(IA32_FIXED_CTR_CTRL, (ctrl_old & !0xF0u64) | 0x30u64, -1)
+                    || !self.drv.write_msr(IA32_PERF_GLOBAL_CTRL, global_old | (1u64 << 33), -1)
+                {
+                    return Ok(None);
+                }
 
                 let mut x: f64 = 1.0001;
                 for _ in 0..500_000 {
@@ -473,5 +487,21 @@ mod tests {
             writes[writes.len() - 2..],
             [(IA32_PERF_GLOBAL_CTRL, 0), (IA32_FIXED_CTR_CTRL, 0)]
         );
+    }
+
+    #[test]
+    fn non_positive_sample_window_is_rejected() {
+        let drv = Arc::new(StuckTimer {
+            msr_writes: std::sync::Mutex::new(Vec::new()),
+        });
+        let meter = BclkMeter {
+            drv,
+            pm_timer_port: 0x1808,
+            timer_32bit: true,
+            status: String::new(),
+        };
+        assert!(meter.measure_tsc_hz(0, 0).is_err());
+        assert!(meter.measure_tsc_hz(-10, 0).is_err());
+        assert_eq!(meter.measure_bclk_from_cycles(0, 0).unwrap(), None);
     }
 }
