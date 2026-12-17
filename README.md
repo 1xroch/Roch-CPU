@@ -56,15 +56,13 @@ Needs polkit, and kernel lockdown off (it is usually tied to Secure Boot): lockd
 
 A setting the BIOS locks or caps (for example the P-core ratio) cannot be raised from the operating system.
 
-## Screenshots
+## Screenshot
 
 <p align="center">
-  <img src="screenshot.png" alt="Roch CPU on Intel LGA1700, Windows" width="270">
-  <img src="screenshot-linux.png" alt="Roch CPU on Arrow Lake, Linux" width="270">
-  <img src="screenshot-amd.png" alt="Roch CPU on AMD Ryzen" width="270">
+  <img src="screenshot.png" alt="Roch CPU on Intel LGA1700, Windows" width="320">
 </p>
 
-Left: 1.0.7 on an i5-14600KF / Z790MPOWER (Windows). Middle: 1.0.8 on a Core Ultra 7 270K Plus / Z890 AORUS TACHYON ICE (Linux, Hyprland). Right: 1.0.5 on a Ryzen 7 9850X3D / X870 AORUS TACHYON ICE. Values are examples, not tuning advice.
+Values shown are examples, not tuning advice.
 
 ## Build from source
 
