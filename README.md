@@ -1,6 +1,6 @@
 <img src="assets/mark.png" alt="Roch" width="96">
 
-# Roch CPU
+# Roch CPU 1.1.0
 
 CPU and DDR5 memory tuning for Intel LGA1700 (12th–14th Gen), Intel LGA1851 (Core Ultra 200S and 200S Plus) and AMD Ryzen, on Windows and Linux: ratios, voltages, power limits and Curve Optimizer in one compact light/dark window. Available controls depend on your hardware and BIOS.
 
@@ -19,6 +19,15 @@ If Windows blocks the driver (Memory Integrity or the vulnerable-driver blocklis
 3. `sudo rochcpu --probe` runs the diagnostics directly.
 
 Needs polkit, and kernel lockdown off (it is usually tied to Secure Boot): lockdown refuses MSR and port access to every program. See [Linux notes](docs/linux.md).
+
+## What's new in 1.1.0
+
+- **Intel LGA1700 live Base Clock (BCLK) control via OC mailbox:** boards without an external EC clock generator (such as MSI PRO Z790-P WIFI DDR4) now support live BCLK tuning through the Intel OC mailbox (`MSR 0x150` `CMD 0x22`/`0x23`), with bounded steps (`<= 2.0 MHz`, `<= 1.0 MHz` upward above 101 MHz), deadband nudge anchoring, cycle-counter verification against the ACPI PM timer, and automatic rollback on fault.
+- **MSI Richtek RT3628AE core voltage control:** added EC-I2C `0x42` fixed-VID control so MSI boards using Richtek VRMs get working live CPU Core Voltage override with Vcore readback checks.
+- **Live CPU telemetry bar:** shows live CPU package temperature, package power draw, and Vcore above the per-core ratio table (can be toggled off in Settings).
+- **Disabled E-core detection:** hybrid Intel CPUs with E-cores disabled in BIOS now show E-Core Ratio visibly grayed out and read-only.
+- **Settings window:** customize light/dark theme, color schemes, individual colors, font, scale, always-on-top, opacity, and the telemetry bar, matching Roch GPU and Roch Viewer.
+- **Faster startup and smaller footprint:** pre-boot hardware and font initialization, skipped zero-EC busy-spins, lower idle CPU/RAM usage, and a smaller release binary.
 
 ## What's new in 1.0.9
 
@@ -39,7 +48,8 @@ Needs polkit, and kernel lockdown off (it is usually tied to Secure Boot): lockd
 - **Intel:** P-core, E-core and ring ratios, per-core and per-E-core-cluster ratios, Core/E-core L2/SA/GT voltage and offset, PL1/PL2.
 - **Arrow Lake (LGA1851):** the same ratios, per-core ratios, ring and power limits, plus the core voltage offset (with the BIOS's Undervolt Protection off). Arrow Lake has no E-core L2 rail and its iGPU is not on the OC mailbox, so those rows are not shown; a fixed core voltage is BIOS-only. D2D and NGU clocks are set at boot only, in the BIOS.
 - **Board regulators:** on the Z890 AORUS TACHYON ICE (Linux), VCCSA and VNNAON through the board's PMBus regulators. Vcore stays the CPU's.
-- **MSI boards:** CPU Core override through the board regulator, base clock and CPU VDD2, each measured after every step (Z690/Z790; not yet mapped on Z890).
+- **MSI boards:** CPU Core override through the board regulator (including Richtek RT3628AE at EC-I2C `0x42`), base clock (via external EC clock generator or Intel OC mailbox) and CPU VDD2, each measured after every step (Z690/Z790; not yet mapped on Z890).
+- **Live telemetry & customization:** optional CPU temperature, power draw and Vcore bar above the per-core ratios, plus a Settings window for themes, colors, fonts, scale and opacity.
 - **AMD Ryzen:** PPT, TDC, EDC, thermal limit, PBO scalar, FMax and Curve Optimizer (all-core and per-core) through the SMU. Optional [PawnIO](https://pawnio.eu) reads back the limits in force.
 - **DDR5:** per-DIMM or synced VDD, VDDQ and VPP, calibrated against each PMIC's own ADC and verified after every write.
 - **Safety:** every write is read back, failed writes roll back, and **0** restores the value found at start-up. The Log explains anything rejected or unavailable.

@@ -167,6 +167,9 @@ impl UiModel for PreviewModel {
     fn read_live(&self) -> LiveReadings {
         LiveReadings::default()
     }
+    fn read_cpu_telemetry(&self) -> (Option<i32>, Option<f64>, Option<f64>) {
+        (Some(42), Some(68.4), Some(1.276))
+    }
     fn measure_bclk(&self) -> Option<f64> {
         None
     }

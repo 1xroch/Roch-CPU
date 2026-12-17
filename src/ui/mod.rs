@@ -4,12 +4,16 @@
 //! `hw_adapter.rs`); [`run_preview`] opens the inert `--ui-preview` fixture.
 
 mod curve_optimizer;
+mod fonts;
 mod log_window;
 mod main_window;
 pub mod model;
+#[allow(dead_code)]
 mod moon;
 mod per_core;
+mod prefs;
 pub mod preview;
+mod settings_window;
 mod text;
 mod theme;
 mod win;
@@ -34,16 +38,20 @@ fn app_icon() -> Arc<IconData> {
     Arc::new(icon)
 }
 
-fn native_options(icon: Arc<IconData>) -> eframe::NativeOptions {
+fn native_options(icon: Arc<IconData>, always_on_top: bool) -> eframe::NativeOptions {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(APP_NAME)
+        .with_app_id("RochCPU")
+        .with_decorations(false)
+        .with_resizable(true)
+        .with_inner_size([500.0, 760.0])
+        .with_min_inner_size([480.0, 400.0])
+        .with_icon(icon);
+    if always_on_top {
+        viewport = viewport.with_always_on_top();
+    }
     eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(APP_NAME)
-            .with_app_id("RochCPU")
-            .with_decorations(false)
-            .with_resizable(true)
-            .with_inner_size([500.0, 760.0])
-            .with_min_inner_size([480.0, 400.0])
-            .with_icon(icon),
+        viewport,
         centered: true,
         persist_window: false,
         ..Default::default()
@@ -51,12 +59,15 @@ fn native_options(icon: Arc<IconData>) -> eframe::NativeOptions {
 }
 
 fn run_window(model: Arc<dyn UiModel>, preview: Option<PreviewOptions>) -> anyhow::Result<()> {
+    // Kick off hardware probing and font disk reads BEFORE eframe creates the Win32/OpenGL
+    // window so driver/CPU/SMBus/Super I/O init overlaps with GL context initialization.
+    let preboot = main_window::PreBoot::start(model.clone(), preview.as_ref());
     let icon = app_icon();
-    let options = native_options(icon.clone());
+    let options = native_options(icon.clone(), preboot.always_on_top());
     eframe::run_native(
         APP_NAME,
         options,
-        Box::new(move |cc| Ok(Box::new(main_window::MainWindow::new(cc, model, preview, icon)))),
+        Box::new(move |cc| Ok(Box::new(main_window::MainWindow::new(cc, model, preview, icon, preboot)))),
     )
     .map_err(|e| anyhow!("{e}"))
 }

@@ -21,6 +21,7 @@ use crate::hw::ec_mailbox::EcMailbox;
 use crate::hw::hypervisor_restrictions;
 use crate::hw::intel_cpu::IntelCpu;
 use crate::hw::msi_core_voltage::MsiCoreVoltage;
+use crate::hw::msi_richtek_core_voltage::MsiRichtekCoreVoltage;
 use crate::hw::native::{self, lock};
 use crate::hw::oc_mailbox::OcMailbox;
 use crate::hw::smbios::SmbiosInfo;
@@ -145,6 +146,7 @@ pub struct HardwareModel {
     settings: Mutex<Vec<Setting>>,
     asus_control: OnceLock<Arc<AsusBoardControl>>,
     core_voltage: OnceLock<Arc<MsiCoreVoltage>>,
+    richtek_core_voltage: OnceLock<Arc<MsiRichtekCoreVoltage>>,
     vdd2: OnceLock<Arc<Vdd2Rail>>,
     bclk_control: OnceLock<Arc<BclkController>>,
     super_io: OnceLock<Arc<SuperIo>>,
@@ -229,6 +231,7 @@ impl HardwareModel {
             settings: Mutex::new(Vec::new()),
             asus_control: OnceLock::new(),
             core_voltage: OnceLock::new(),
+            richtek_core_voltage: OnceLock::new(),
             vdd2: OnceLock::new(),
             bclk_control: OnceLock::new(),
             super_io: OnceLock::new(),
@@ -332,9 +335,13 @@ impl HardwareModel {
     pub fn vdd2(&self) -> Option<Arc<Vdd2Rail>> {
         self.vdd2.get().cloned()
     }
-    /// MSI board-side CPU-core regulator control. The Intel mailbox alone is insufficient on these boards.
+    /// MSI board-side CPU-core regulator control (Renesas at EC-I2C 0xC6).
     pub fn core_voltage(&self) -> Option<Arc<MsiCoreVoltage>> {
         self.core_voltage.get().cloned()
+    }
+    /// MSI board-side CPU-core regulator control (Richtek RT3628AE at EC-I2C 0x42/0x40).
+    pub fn richtek_core_voltage(&self) -> Option<Arc<MsiRichtekCoreVoltage>> {
+        self.richtek_core_voltage.get().cloned()
     }
     pub fn core_voltage_status(&self) -> String {
         lock(&self.core_voltage_status).clone()
@@ -470,6 +477,7 @@ impl HardwareModel {
 
             self.initialize_smbus(&driver);
             self.initialize_super_io(&driver);
+            self.try_initialize_oc_mailbox_bclk();
             #[cfg(target_os = "linux")]
             if self.cpu().is_some() {
                 self.initialize_board_vr(&driver);
@@ -626,15 +634,18 @@ impl HardwareModel {
         if self.cpu().is_some() && msi_board(self.smbios()) {
             // One bounded core-PAGE read/restore, before constructing the target row.
             // No voltage/mode target is changed, and periodic refresh never selects PAGE.
-            self.initialize_core_voltage();
+            let renesas = self.initialize_core_voltage();
+            self.try_initialize_richtek_core_voltage(&mailbox, &renesas);
         }
         if let (Some(cpu), Some(meter)) = (self.cpu(), self.bclk().filter(|b| b.is_available())) {
             let measure = Box::new(move || meter.measure_bclk_from_cycles(cpu.first_p_thread(), 150).ok().flatten());
             let control = BclkController::new(EcClockGen::new(mailbox.clone()), measure);
             let captured = control.capture_baseline()?;
             let status = control.status();
-            if captured {
+            if control.baseline_mhz() > 0.0 {
                 *lock(&self.ctx.last_bclk) = Some(control.baseline_mhz());
+            }
+            if captured {
                 let _ = self.bclk_control.set(Arc::new(control));
             }
             self.emit(&format!("Clock generator: {status}"));
@@ -656,6 +667,42 @@ impl HardwareModel {
         Ok(())
     }
 
+    /// Fallback live BCLK control through the Intel LGA1700 OC mailbox (`MSR 0x150 CMD 0x22/0x23`),
+    /// the same interface MSI Dragon Power's `ADLClock` drives on boards without a discrete EC clock
+    /// generator (such as MSI PRO Z790-P WIFI DDR4). Runs only when no EC clock generator was found.
+    fn try_initialize_oc_mailbox_bclk(&self) {
+        if self.bclk_control.get().is_some() || !self.mailbox_available() || self.oc_locked() {
+            return;
+        }
+        let (Some(cpu), Some(meter)) = (self.cpu(), self.bclk().filter(|b| b.is_available())) else {
+            return;
+        };
+        if !cpu.is_lga1700_family() {
+            return;
+        }
+        let thread = cpu.first_p_thread();
+        let control = BclkController::new_oc_mailbox(
+            cpu.mailbox().clone(),
+            Box::new(move || meter.measure_bclk_from_cycles(thread, 150).ok().flatten()),
+        );
+        match control.capture_baseline() {
+            Ok(true) => {
+                let status = control.status();
+                if control.baseline_mhz() > 0.0 {
+                    *lock(&self.ctx.last_bclk) = Some(control.baseline_mhz());
+                }
+                let _ = self.bclk_control.set(Arc::new(control));
+                self.emit(&format!("Base clock control: {status}"));
+            }
+            Ok(false) => {
+                self.emit(&format!("Base clock OC mailbox: {}", control.status()));
+            }
+            Err(e) => {
+                self.emit(&format!("Base clock OC mailbox error: {e}"));
+            }
+        }
+    }
+
     fn initialize_intel(&self, driver: &Arc<dyn KernelDriver>) {
         let r: Result<()> = (|| {
             let cpu = Arc::new(IntelCpu::new(driver.clone())?);
@@ -672,6 +719,9 @@ impl HardwareModel {
                 cpu.base_ratio(),
                 cpu.tj_max()
             ));
+            if cpu.e_cores_disabled() {
+                self.emit("E-cores are disabled in the BIOS; E-Core Ratio is shown disabled.");
+            }
             if !cpu.is_known_desktop() {
                 self.emit("Warning: this CPU is not a known LGA1700 (12th-14th Gen) or LGA1851 (Core Ultra 200S) desktop part. Ratio/voltage controls may not behave as expected.");
             }
@@ -712,6 +762,11 @@ impl HardwareModel {
                     }
                     Err(e) => self.emit(&format!("Startup OC mailbox core read failed: {e}")),
                 }
+            }
+            // Seed the RAPL package energy counter early so the first UI telemetry read
+            // (after SMBus/Super I/O init finishes) already has a >200 ms delta for live watts.
+            if let Ok((j, wrap)) = cpu.read_package_energy() {
+                let _ = self.power_from_energy(j, wrap);
             }
             Ok(())
         })();
@@ -812,6 +867,9 @@ impl HardwareModel {
                 }
                 Err(ts) => self.emit(&format!("SMU power table: {ts}")),
             }
+            if let Ok((j, wrap)) = amd.read_package_energy() {
+                let _ = self.power_from_energy(j, wrap);
+            }
             Ok(())
         })();
         if let Err(e) = r {
@@ -852,10 +910,9 @@ impl HardwareModel {
             rows.push(s);
         }
         {
-            // Not only when E-cores are enabled: with them disabled in the BIOS the table still
-            // reads (Dragon Power shows it), and setting it takes effect once they are enabled.
-            let e_disabled = cpu.as_ref().is_some_and(|c| c.e_core_count() == 0);
-            let has_e = cpu.as_ref().is_some_and(|c| c.e_core_count() > 0 || c.read_e_core_all_core_ratio().is_ok_and(|r| r > 0));
+            let e_enabled = cpu.as_ref().is_some_and(|c| c.e_cores_enabled());
+            let has_e = cpu.as_ref().is_some_and(|c| c.has_e_core_support());
+            let e_disabled = has_e && !e_enabled;
             let mut s = Setting::new("ecore_ratio", "E-Core Ratio", SettingGroup::Clocks);
             s.min = 8.0;
             s.max = 120.0;
@@ -863,11 +920,18 @@ impl HardwareModel {
             s.require_read_back = true;
             if let (Some(c), true) = (cpu.clone(), has_e) {
                 let r = c.clone();
-                s.read = Arc::new(move || Ok(Some(r.read_e_core_all_core_ratio()? as f64)));
-                s.write = Some(Arc::new(move |v| c.write_e_core_all_core_ratio(v.round_ties_even() as i32)));
+                if e_enabled {
+                    s.read = Arc::new(move || Ok(Some(r.read_e_core_all_core_ratio()? as f64)));
+                    s.write = Some(Arc::new(move |v| c.write_e_core_all_core_ratio(v.round_ties_even() as i32)));
+                } else {
+                    // E-cores are disabled in the BIOS: keep the row visible (showing any stored
+                    // MSR 0x650 ratio) but leave write=None so the UI grays it out and writes do nothing.
+                    s.read = Arc::new(move || Ok(r.read_e_core_all_core_ratio().ok().filter(|&v| v > 0).map(|v| v as f64)));
+                    s.disabled_label = Some("E-cores disabled".into());
+                }
             }
             s.note = Some(if e_disabled {
-                "All-core E-core multiplier (MSR 0x650). The E-cores are disabled in the BIOS: the value is stored but changes nothing until they are enabled.".into()
+                "All-core E-core multiplier (MSR 0x650). E-cores are disabled in the BIOS, so changing this ratio has no effect. Re-enable E-cores in the BIOS to adjust it.".into()
             } else {
                 "All-core E-core multiplier (MSR 0x650).".into()
             });
@@ -896,10 +960,21 @@ impl HardwareModel {
         let msi = msi_board(self.smbios());
         let restriction = self.voltage_access_restriction();
         let core_voltage = self.core_voltage();
-        let domain_readable = |d: i32| cpu.as_ref().is_some_and(|c| c.mailbox().read_domain(d).is_ok());
+        let richtek_core = self.richtek_core_voltage();
+        // Read each FIVR domain once up front so both availability probing and startup-override
+        // capture reuse the same mailbox read instead of querying every domain twice.
+        let cached_domains: [Option<crate::hw::oc_mailbox::VfDomainSettings>; 6] = std::array::from_fn(|d| {
+            if !mb_ok {
+                return None;
+            }
+            cpu.as_ref().and_then(|c| c.mailbox().read_domain(d as i32).ok())
+        });
+        let domain_cached = |d: i32| cached_domains.get(d as usize).and_then(|v| v.clone());
+        let domain_readable = |d: i32| cached_domains.get(d as usize).is_some_and(|v| v.is_some());
 
         let add_domain = |id_prefix: &str, name: &str, domain: i32, min_v: f64, max_v: f64, available: bool| -> [Setting; 2] {
-            let row_available = available && (domain != OcMailbox::DOMAIN_CORE || !msi || core_voltage.is_some());
+            let row_available =
+                available && (domain != OcMailbox::DOMAIN_CORE || !msi || core_voltage.is_some() || richtek_core.is_some());
             let mut s = Setting::new(format!("{id_prefix}_v"), format!("{name} Voltage"), SettingGroup::Voltages);
             s.unit = "V".into();
             s.min = min_v;
@@ -907,11 +982,15 @@ impl HardwareModel {
             s.decimals = 3;
             if let (Some(c), true) = (cpu.clone(), mb_ok && row_available) {
                 let cv = core_voltage.clone();
+                let rt = richtek_core.clone();
                 let rc = c.clone();
                 s.read = Arc::new(move || {
                     if domain == OcMailbox::DOMAIN_CORE {
                         if let Some(cv) = &cv {
                             return cv.read_target_volts();
+                        }
+                        if let Some(rt) = &rt {
+                            return rt.read_target_volts();
                         }
                     }
                     let st = rc.mailbox().read_domain(domain)?;
@@ -925,29 +1004,40 @@ impl HardwareModel {
                     // Showing telemetry here makes Apply skip a real requested override.
                     Ok(None)
                 });
-                let (wc, wcv) = (c.clone(), core_voltage.clone());
-                s.write = Some(Arc::new(move |v| match (&wcv, domain == OcMailbox::DOMAIN_CORE) {
-                    (Some(reg), true) => write_msi_core_override(reg, wc.mailbox(), v),
+                let (wc, wcv, wrt) = (c.clone(), core_voltage.clone(), richtek_core.clone());
+                s.write = Some(Arc::new(move |v| match (&wcv, &wrt, domain == OcMailbox::DOMAIN_CORE) {
+                    (Some(reg), _, true) => write_msi_core_override(reg, wc.mailbox(), v),
+                    (_, Some(rt), true) => write_msi_richtek_core_override(rt, wc.mailbox(), v),
                     _ => wc.mailbox().set_override(domain, v),
                 }));
-                let (dc, dcv) = (c.clone(), core_voltage.clone());
+                let (dc, dcv, drt) = (c.clone(), core_voltage.clone(), richtek_core.clone());
                 // Rows are built once, at start-up, so this is what the BIOS left. Restoring a
                 // domain the BIOS had in override mode to Auto instead (the .NET behaviour) drops
                 // e.g. a fixed 1.189 V SA to adaptive voltage - which hard-froze the Z790 MPOWER
                 // with overclocked DDR5. Put back the start-up override; Auto only if it was Auto.
-                let startup_override = c.mailbox().read_domain(domain).ok().filter(|d| d.override_mode).map(|d| d.target_volts);
+                let startup_domain = domain_cached(domain);
+                let startup_override = startup_domain.as_ref().filter(|d| d.override_mode).map(|d| d.target_volts);
                 let msi_startup = core_voltage.as_ref().and_then(|reg| reg.verified_baseline()).and_then(|b| b.target_volts());
-                s.restore_default = Some(Arc::new(move || match (&dcv, domain == OcMailbox::DOMAIN_CORE) {
-                    (Some(reg), true) => match msi_startup {
+                let rt_startup = richtek_core.as_ref().map(|rt| rt.verified_baseline());
+                s.restore_default = Some(Arc::new(move || match (&dcv, &drt, domain == OcMailbox::DOMAIN_CORE) {
+                    (Some(reg), _, true) => match msi_startup {
                         Some(v) => write_msi_core_override(reg, dc.mailbox(), v),
                         None => clear_msi_core_override(reg, dc.mailbox()),
                     },
+                    (_, Some(rt), true) => restore_msi_richtek_core_default(
+                        rt,
+                        dc.mailbox(),
+                        rt_startup.unwrap_or_else(|| rt.verified_baseline()),
+                        startup_domain.clone(),
+                    ),
                     _ => dc.mailbox().set_override(domain, startup_override.unwrap_or(0.0)),
                 }));
             }
             s.note = Some(restriction.clone().unwrap_or_else(|| {
                 if domain == OcMailbox::DOMAIN_CORE && core_voltage.is_some() {
                     "CPU-core override written to both the MSI board regulator and Intel OC mailbox, in the same order as MSI Dragon Power. Both targets are read back; a failure rolls the regulator back. Enter 0 to return to adaptive mode.".into()
+                } else if domain == OcMailbox::DOMAIN_CORE && richtek_core.is_some() {
+                    "CPU-core fixed VID written to both the MSI Richtek RT3628AE regulator (5 mV steps) and Intel OC mailbox. Both targets are read back and measured Vcore is checked; a failure rolls back. Enter 0 to restore the start-up voltage.".into()
                 } else if domain == OcMailbox::DOMAIN_ECORE {
                     // MSI Dragon Power 1.0.0.25 reads this same domain (mailbox 0x80000510) and,
                     // when the target field is 0, displays a hard-coded 1.050 V (0x19A28 in its
@@ -1133,12 +1223,24 @@ impl HardwareModel {
 
     fn add_bclk_row(&self, rows: &mut Vec<Setting>) {
         let control = self.bclk_control();
+        let oc_mailbox = control.as_ref().is_some_and(|c| c.is_oc_mailbox());
         let mut s = Setting::new("bclk", "Base Clock", SettingGroup::Clocks);
         s.min = if control.is_some() { BclkController::MIN_BCLK_MHZ } else { 10.0 };
         s.max = if control.is_some() { BclkController::MAX_BCLK_MHZ } else { 655.25 };
         s.decimals = 2;
-        let ctx = self.ctx.clone();
-        s.read = Arc::new(move || Ok(*lock(&ctx.last_bclk)));
+        if let Some(c) = control.clone().filter(|c| c.is_oc_mailbox()) {
+            let ctx = self.ctx.clone();
+            s.read = Arc::new(move || {
+                if let Ok(Some(mhz)) = c.read_target_mhz() {
+                    *lock(&ctx.last_bclk) = Some(mhz);
+                    return Ok(Some(mhz));
+                }
+                Ok(*lock(&ctx.last_bclk))
+            });
+        } else {
+            let ctx = self.ctx.clone();
+            s.read = Arc::new(move || Ok(*lock(&ctx.last_bclk)));
+        }
         s.default_value = control.as_ref().map(|c| c.baseline_mhz());
         if let Some(c) = control.clone() {
             let (ctx, emit) = (self.ctx.clone(), self.emitter());
@@ -1147,7 +1249,13 @@ impl HardwareModel {
                 if !wc.set_bclk(v, Some(&emit))? {
                     bail!("{}", wc.status());
                 }
-                ctx.measure_bclk();
+                if wc.is_oc_mailbox() {
+                    if let Ok(Some(mhz)) = wc.read_target_mhz() {
+                        *lock(&ctx.last_bclk) = Some(mhz);
+                    }
+                } else {
+                    ctx.measure_bclk();
+                }
                 Ok(())
             }));
             let ctx = self.ctx.clone();
@@ -1155,7 +1263,13 @@ impl HardwareModel {
                 if !c.restore()? {
                     bail!("{}", c.status());
                 }
-                ctx.measure_bclk();
+                if c.is_oc_mailbox() {
+                    if let Ok(Some(mhz)) = c.read_target_mhz() {
+                        *lock(&ctx.last_bclk) = Some(mhz);
+                    }
+                } else {
+                    ctx.measure_bclk();
+                }
                 Ok(())
             }));
         }
@@ -1168,8 +1282,15 @@ impl HardwareModel {
             "Measured physical BCLK. The ASUS scalar target read back during testing, but the physical clock did not move. Live writes remain unavailable until a working clock-generator interface is verified.".into()
         } else if control.is_none() {
             "Real core clocks counted against the ACPI timer, so it tracks a BCLK change made anywhere - including \
-             one made in the board vendor's tool while this is running. Read-only here: the write path goes through \
-             the board's own clock generator, which is only reachable where the board's EC exposes it."
+             one made in BIOS or another tool while this is running. Read-only here: live BCLK control requires a \
+             board with a discrete external clock generator reachable over the EC or an unlocked LGA1700 CPU OC \
+             mailbox."
+                .into()
+        } else if oc_mailbox {
+            "Set through the Intel OC mailbox (MSR 0x150 CMD 0x22/0x23, the same interface used by MSI Dragon Power \
+             on boards without an external EC clock generator). Every step is verified against real CPU core cycles \
+             timed by the ACPI timer, and any step that lands off target restores the start-up value. Enter 0 to put \
+             back the start-up value."
                 .into()
         } else {
             "Set through the board's clock generator, over the EC's own I2C bus. Every step is measured against the \
@@ -1670,6 +1791,7 @@ impl HardwareModel {
     pub fn refresh_all(&self, capture_defaults: bool) {
         let snapshot: Vec<Setting> = lock(&self.settings).clone();
         let core_baseline = self.core_voltage().and_then(|cv| cv.verified_baseline());
+        let richtek_baseline = self.richtek_core_voltage().map(|rt| rt.verified_baseline());
         let mut results = Vec::with_capacity(snapshot.len());
         for s in &snapshot {
             let current = if !s.available {
@@ -1689,8 +1811,9 @@ impl HardwareModel {
         for (row, current) in rows.iter_mut().zip(results) {
             row.current = current;
             if capture_defaults {
-                row.default_value = match (&core_baseline, row.id.as_str()) {
-                    (Some(b), "core_v") => b.target_volts(),
+                row.default_value = match (&core_baseline, &richtek_baseline, row.id.as_str()) {
+                    (Some(b), _, "core_v") => b.target_volts(),
+                    (_, Some(b), "core_v") => b.target_volts(),
                     _ => row.default_value.or(row.current),
                 };
             }
@@ -1802,7 +1925,12 @@ impl HardwareModel {
             false
         };
         let Some(write) = s.write.clone().filter(|_| s.available) else {
-            return fail(s, "unavailable or read-only.".into());
+            let reason = s
+                .disabled_label
+                .as_ref()
+                .map(|label| format!("{label}."))
+                .unwrap_or_else(|| "unavailable or read-only.".into());
+            return fail(s, reason);
         };
         if !value.is_finite() {
             return fail(s, "enter a finite number.".into());
@@ -1882,7 +2010,7 @@ impl HardwareModel {
                 }
             }
             self.emit(&format!("{}: set to {}{unit_suffix} (now {}).", s.name, s.format(value), s.current_text()));
-            if s.id == "core_v" && self.core_voltage().is_some() {
+            if s.id == "core_v" && (self.core_voltage().is_some() || self.richtek_core_voltage().is_some()) {
                 self.core_voltage_ignored.store(false, Ordering::SeqCst);
                 self.emit(&format!("{}: MSI regulator and Intel mailbox both read back {} V.", s.name, s.current_text()));
             }
@@ -2022,8 +2150,11 @@ impl HardwareModel {
 
         // A real change must be in the same direction as the request, clear of the rail's own
         // noise band, and a decent fraction of what was asked for. Magnitude alone is not enough:
-        // idle Vcore wanders by tens of millivolts on its own.
-        let noise = (r0.1.max(r1.1) * 1000.0).max(12.0);
+        // idle Vcore wanders by tens of millivolts on its own. For small intentional steps (<15 mV,
+        // e.g. 5 mV / 10 mV on a 1 mV Super I/O), keep the measured spread plus a 3 mV floor so
+        // real small changes are not rejected by a 12 mV constant floor.
+        let floor_mv = if expected_mv.abs() < 15.0 { 3.0 } else { 12.0 };
+        let noise = (r0.1.max(r1.1) * 1000.0).max(floor_mv);
         let same_direction = sign(d_rail) == sign(expected_mv);
         let followed = same_direction && d_rail.abs() > noise && d_rail.abs() >= expected_mv.abs() * 0.35;
 
@@ -2103,25 +2234,63 @@ impl HardwareModel {
         st
     }
 
+    /// Lightweight live CPU package temperature (C), package power (W), and Vcore (V).
+    /// Prefers measured VRM Vcore (ASUS EC or Super I/O) and falls back to CPU VID when no
+    /// board rail monitor is available.
+    pub fn read_cpu_telemetry(&self) -> (Option<i32>, Option<f64>, Option<f64>) {
+        let vrm_vcore = match self.asus_control() {
+            Some(a) => a.read_vcore().ok(),
+            None => self.super_io().and_then(|s| s.read_vcore()),
+        }
+        .filter(|&v| v.is_finite() && v > 0.3 && v < 2.5);
+
+        if let Some(cpu) = self.cpu() {
+            let temp = cpu.read_package_temperature().ok();
+            let watts = cpu.read_package_energy().ok().and_then(|(j, wrap)| self.power_from_energy(j, wrap));
+            let vcore = vrm_vcore.or_else(|| {
+                cpu.read_perf_status(cpu.first_p_thread())
+                    .ok()
+                    .map(|(_, vid)| vid)
+                    .filter(|&v| v.is_finite() && v > 0.3 && v < 2.5)
+            });
+            return (temp, watts, vcore);
+        }
+        if let Some(amd) = self.amd() {
+            let temp = amd.read_temperature().map(|t| t.round_ties_even() as i32);
+            let watts = amd.read_package_energy().ok().and_then(|(j, wrap)| self.power_from_energy(j, wrap));
+            let vcore = vrm_vcore.or_else(|| amd.read_core_vid().filter(|&v| v.is_finite() && v > 0.3 && v < 2.5));
+            return (temp, watts, vcore);
+        }
+        (None, None, vrm_vcore)
+    }
+
     /// Package power from two RAPL energy counter samples; the first call only primes the counter.
     /// `wrap` is the energy the 32-bit counter wraps at, which follows the CPU's own energy unit.
     fn power_from_energy(&self, joules: f64, wrap: f64) -> Option<f64> {
         let now = Instant::now();
         let mut e = lock(&self.energy);
-        let mut watts = None;
         if let Some(at) = e.1 {
             let dt = (now - at).as_secs_f64();
-            let de = energy_delta(e.0, joules, wrap);
-            if dt > 0.2 {
-                watts = Some(de / dt);
+            if dt <= 0.2 {
+                // Keep the earlier baseline so back-to-back reads never starve the delta.
+                return None;
             }
+            let de = energy_delta(e.0, joules, wrap);
+            *e = (joules, Some(now));
+            return Some(de / dt);
         }
         *e = (joules, Some(now));
-        watts
+        None
     }
 
     /// Blocking measurement; call from a background thread. See [`Ctx::measure_bclk`].
     pub fn measure_bclk(&self) -> Option<f64> {
+        if let Some(ctl) = self.bclk_control.get().filter(|c| c.is_oc_mailbox()) {
+            if let Ok(Some(mhz)) = ctl.read_target_mhz() {
+                *lock(&self.ctx.last_bclk) = Some(mhz);
+                return Some(mhz);
+            }
+        }
         self.ctx.measure_bclk()
     }
 }
@@ -2156,7 +2325,9 @@ fn read_curve_optimizer_with(amd: &AmdCpu, ctx: &Ctx, smu_available: bool, core:
     lock(&ctx.last_co).get(&core.index).copied()
 }
 
-use core_voltage_recovery::{clear_msi_core_override, write_msi_core_override};
+use core_voltage_recovery::{
+    clear_msi_core_override, restore_msi_richtek_core_default, write_msi_core_override, write_msi_richtek_core_override,
+};
 
 /// Inert construction for tests: no SMBIOS read, no driver, no detection. The setters stand in
 /// for the reflection the .NET tests used to populate a model without its production constructor.
@@ -2354,6 +2525,21 @@ mod tests {
     }
 
     #[test]
+    fn rapid_energy_polls_do_not_starve_power_baseline() {
+        let hw = model();
+        assert_eq!(hw.power_from_energy(100.0, 65536.0), None);
+        // A second read within 200 ms must return None without clobbering the baseline.
+        assert_eq!(hw.power_from_energy(105.0, 65536.0), None);
+        // Backdate the stored baseline by 1 second; the next read should use the original 100.0 J.
+        {
+            let mut e = lock(&hw.energy);
+            e.1 = Some(Instant::now() - std::time::Duration::from_secs(1));
+        }
+        let watts = hw.power_from_energy(150.0, 65536.0).expect("power after 1s");
+        assert!((watts - 50.0).abs() < 2.0, "expected ~50 W, got {watts}");
+    }
+
+    #[test]
     fn reset_reports_failure_instead_of_unconditional_success() {
         let mut s = ratio_row();
         s.current = Some(54.0);
@@ -2393,5 +2579,70 @@ mod tests {
         let hw = model();
         hw.settings().push(s);
         assert!(hw.restore_default("vr_sa"));
+    }
+
+    #[test]
+    fn disabled_ecore_ratio_is_visible_read_only_and_refuses_writes() {
+        use crate::hw::intel_cpu::LogicalCpu;
+        use crate::hw::KernelDriver;
+        use std::any::Any;
+        struct StubMsrDriver(u64);
+        impl KernelDriver for StubMsrDriver {
+            fn name(&self) -> String { "stub".into() }
+            fn is_open(&self) -> bool { true }
+            fn read_msr(&self, msr: u32, _cpu: i32) -> Option<u64> {
+                match msr {
+                    IntelCpu::MSR_ATOM_TURBO_RATIO_LIMIT => Some(self.0),
+                    IntelCpu::MSR_TURBO_RATIO_LIMIT => Some(0x39),
+                    IntelCpu::MSR_UNCORE_RATIO_LIMIT => Some(0x3232),
+                    _ => None,
+                }
+            }
+            fn write_msr(&self, _msr: u32, _v: u64, _cpu: i32) -> bool { false }
+            fn read_io_port_byte(&self, _p: u16) -> Result<u8> { bail!("unused") }
+            fn read_io_port_word(&self, _p: u16) -> Result<u16> { bail!("unused") }
+            fn read_io_port_dword(&self, _p: u16) -> Result<u32> { bail!("unused") }
+            fn write_io_port_byte(&self, _p: u16, _v: u8) -> Result<()> { bail!("unused") }
+            fn write_io_port_word(&self, _p: u16, _v: u16) -> Result<()> { bail!("unused") }
+            fn write_io_port_dword(&self, _p: u16, _v: u32) -> Result<()> { bail!("unused") }
+            fn read_pci_config(&self, _b: u8, _d: u8, _f: u8, _o: u16) -> Option<u32> { None }
+            fn write_pci_config(&self, _b: u8, _d: u8, _f: u8, _o: u16, _v: u32) -> bool { false }
+            fn as_any(&self) -> &dyn Any { self }
+        }
+
+        // E-cores disabled (0 E-cores in topology), stored MSR 0x650 = 45
+        let drv: Arc<dyn KernelDriver> = Arc::new(StubMsrDriver(45));
+        let topo = vec![LogicalCpu::new(0, 0, 0, true), LogicalCpu::new(1, 1, 0, true)];
+        let cpu = Arc::new(IntelCpu::with_topology(drv, topo).unwrap());
+        let hw = model();
+        let _ = hw.ctx.cpu.set(cpu);
+        let mut rows = Vec::new();
+        hw.build_intel_settings(&mut rows);
+        *hw.settings() = rows;
+        hw.refresh_all(true);
+
+        let ecore = hw.setting("ecore_ratio").expect("ecore_ratio row");
+        assert!(ecore.available, "E-Core Ratio should stay visible when E-cores are disabled");
+        assert!(ecore.read_only(), "E-Core Ratio should be read-only when E-cores are disabled");
+        assert!(ecore.is_disabled(), "E-Core Ratio should be marked disabled");
+        assert_eq!(ecore.disabled_label.as_deref(), Some("E-cores disabled"));
+        assert_eq!(ecore.current, Some(45.0));
+        assert!(!hw.apply("ecore_ratio", 44.0));
+        assert_eq!(hw.setting("ecore_ratio").unwrap().last_error.as_deref(), Some("E-cores disabled."));
+
+        // E-cores enabled (1 P-core + 1 E-core) -> writable and not disabled
+        let drv_on: Arc<dyn KernelDriver> = Arc::new(StubMsrDriver(45));
+        let topo_on = vec![LogicalCpu::new(0, 0, 0, true), LogicalCpu::new(1, 8, 4, false)];
+        let cpu_on = Arc::new(IntelCpu::with_topology(drv_on, topo_on).unwrap());
+        let hw_on = model();
+        let _ = hw_on.ctx.cpu.set(cpu_on);
+        let mut rows_on = Vec::new();
+        hw_on.build_intel_settings(&mut rows_on);
+        *hw_on.settings() = rows_on;
+        let ecore_on = hw_on.setting("ecore_ratio").expect("ecore_ratio row");
+        assert!(ecore_on.available);
+        assert!(!ecore_on.read_only());
+        assert!(!ecore_on.is_disabled());
+        assert_eq!(ecore_on.disabled_label, None);
     }
 }

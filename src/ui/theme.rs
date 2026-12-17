@@ -1,118 +1,176 @@
-//! The Roch Studio look shared with Roch GPU and Roch Viewer: black, grey, red, white.
-//! No OS chrome on the main window; a drawn title bar; flat controls with a red accent on hover.
+//! The Roch Studio look shared with Roch GPU and Roch Viewer, driven live by [`Prefs`].
+//! No OS chrome on the main window; a drawn title bar; flat controls (with configurable
+//! corner roundness, colours, contrast, fonts, row shading and scale).
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Once, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use anyhow::Result;
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily, FontId, Margin, Rect, Response,
-    Sense, Stroke, StrokeKind, Ui, Visuals, vec2,
+    self, Align2, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily, FontId, Margin, Rect,
+    Response, Sense, Stroke, StrokeKind, Ui, Visuals, vec2,
 };
 
-static DARK: AtomicBool = AtomicBool::new(false);
+use super::prefs::{self, Colors, Prefs};
+
 static PREVIEW: AtomicBool = AtomicBool::new(false);
-static LOADED: Once = Once::new();
-
-/// `%LOCALAPPDATA%\Roch CPU\theme.txt` on Windows; on Linux `~/.config/RochCPU/theme.txt`
-/// (or under `$XDG_CONFIG_HOME`), beside Roch Viewer's and Roch Monitor's settings. Linux used to
-/// look for LOCALAPPDATA too, which it never has, so the choice was never saved there.
-fn preference_path() -> Option<PathBuf> {
-    #[cfg(windows)]
-    let base = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Roch CPU"));
-    #[cfg(not(windows))]
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .map(|config| config.join("RochCPU"));
-    base.map(|dir| dir.join("theme.txt"))
-}
-
-/// Light unless the user has chosen dark.
-fn load_dark() -> bool {
-    preference_path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .is_some_and(|t| t.trim() == "dark")
-}
-
-pub fn is_dark() -> bool {
-    LOADED.call_once(|| {
-        if !PREVIEW.load(Ordering::SeqCst) {
-            DARK.store(load_dark(), Ordering::SeqCst);
-        }
-    });
-    DARK.load(Ordering::SeqCst)
-}
-
-/// The explicit fixture mode changes colors only in memory, without saving user preferences.
-pub fn configure_preview(dark: bool) {
-    PREVIEW.store(true, Ordering::SeqCst);
-    LOADED.call_once(|| {});
-    DARK.store(dark, Ordering::SeqCst);
-}
-
-/// Flips the palette and saves the choice (except in the preview). The palette has already
-/// flipped when this returns an error; only the save failed.
-pub fn toggle() -> Result<()> {
-    let dark = !is_dark();
-    DARK.store(dark, Ordering::SeqCst);
-    if !PREVIEW.load(Ordering::SeqCst) {
-        let path = preference_path().ok_or_else(|| {
-            anyhow::anyhow!(
-                "No settings folder: LOCALAPPDATA (Windows) or HOME (Linux) is not set."
-            )
-        })?;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::write(path, if dark { "dark" } else { "light" })?;
-    }
-    Ok(())
-}
 
 const fn hex(rgb: u32) -> Color32 {
     Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
 }
 
-fn tone(dark: u32, light: u32) -> Color32 {
-    hex(if is_dark() { dark } else { light })
+#[derive(Clone, Copy)]
+struct ThemeState {
+    dark: bool,
+    bg: Color32,
+    border: Color32,
+    text: Color32,
+    muted: Color32,
+    disabled_fill: Color32,
+    disabled_text: Color32,
+    title_hover: Color32,
+    accent: Color32,
+    brand: Color32,
+    brand_hover: Color32,
+    shading: Color32,
+    row_shading: bool,
+    text_delta: f32,
+    row_delta: f32,
+    bold_headings: bool,
+    corner_radius: f32,
 }
 
-// Pure surfaces and shared semantic roles from the Roch family UI contract.
+impl ThemeState {
+    const fn default_light() -> Self {
+        let c = Colors::DEFAULT_LIGHT;
+        Self {
+            dark: false,
+            bg: c.background,
+            border: c.border,
+            text: c.text,
+            muted: c.dimmed,
+            disabled_fill: hex(0xF0F0F0),
+            disabled_text: hex(0x8A8A8A),
+            title_hover: c.hover,
+            accent: c.value,
+            brand: c.accent,
+            brand_hover: c.accent_hover,
+            shading: c.shading,
+            row_shading: false,
+            text_delta: 0.0,
+            row_delta: 0.0,
+            bold_headings: true,
+            corner_radius: 0.0,
+        }
+    }
+
+    fn from_prefs(prefs: &Prefs, dark: bool) -> Self {
+        let c = prefs.colors(dark);
+        let text = prefs::apply_contrast(c.text, c.background, prefs.contrast);
+        let muted = prefs::apply_contrast(c.dimmed, c.background, prefs.contrast);
+        let accent = prefs::apply_contrast(c.value, c.background, prefs.contrast);
+        Self {
+            dark,
+            bg: c.background,
+            border: c.border,
+            text,
+            muted,
+            disabled_fill: prefs::mix(c.background, c.shading, 0.9),
+            disabled_text: prefs::mix(muted, c.background, 0.28),
+            title_hover: c.hover,
+            accent,
+            brand: c.accent,
+            brand_hover: c.accent_hover,
+            shading: c.shading,
+            row_shading: prefs.row_shading,
+            text_delta: prefs.text_delta,
+            row_delta: prefs.row_delta,
+            bold_headings: prefs.bold_headings,
+            corner_radius: prefs.corner_radius,
+        }
+    }
+}
+
+thread_local! {
+    static STATE: Cell<ThemeState> = const { Cell::new(ThemeState::default_light()) };
+}
+
+fn state() -> ThemeState {
+    STATE.with(Cell::get)
+}
+
+fn set_state(next: ThemeState) {
+    STATE.with(|s| s.set(next));
+}
+
+pub fn is_dark() -> bool {
+    state().dark
+}
+
+/// The explicit fixture mode changes colours only in memory, without saving user preferences.
+pub fn configure_preview(dark: bool) {
+    PREVIEW.store(true, Ordering::SeqCst);
+    let prefs = Prefs {
+        theme: if dark { prefs::ThemeMode::Dark } else { prefs::ThemeMode::Light },
+        ..Prefs::default()
+    };
+    set_state(ThemeState::from_prefs(&prefs, dark));
+}
+
+/// Apply live appearance preferences and update egui's visuals.
+pub fn apply_prefs(ctx: &egui::Context, prefs: &Prefs, dark: bool) {
+    set_state(ThemeState::from_prefs(prefs, dark));
+    apply_visuals(ctx);
+}
+
+// Semantic palette roles driven by active Prefs.
 pub fn bg() -> Color32 {
-    tone(0x000000, 0xFFFFFF)
+    state().bg
 }
 pub fn panel() -> Color32 {
-    bg()
+    state().bg
 }
 pub fn panel_alt() -> Color32 {
-    bg()
+    state().bg
 }
-/// Title bar: the same colour as the body, so the window reads as one surface.
 pub fn title_bar() -> Color32 {
-    bg()
+    state().bg
 }
 pub fn border() -> Color32 {
-    tone(0x383838, 0xD0D0D0)
+    state().border
 }
 pub fn text() -> Color32 {
-    tone(0xFFFFFF, 0x000000)
+    state().text
 }
 pub fn muted() -> Color32 {
-    tone(0xA0A0A0, 0x62666D)
+    state().muted
+}
+pub fn disabled_fill() -> Color32 {
+    state().disabled_fill
+}
+pub fn disabled_text() -> Color32 {
+    state().disabled_text
 }
 pub fn title_hover() -> Color32 {
-    tone(0x222222, 0xE6E6E6)
+    state().title_hover
 }
 pub const CLOSE_HOVER: Color32 = hex(0xC42B1C);
 pub fn accent() -> Color32 {
-    tone(0xFF5A5F, 0xB91C1C)
+    state().accent
 }
-pub const SELECTED: Color32 = hex(0xD0343A);
-pub const HOVER: Color32 = hex(0xE0383E);
-pub const ACCENT_DIM: Color32 = SELECTED;
+pub fn brand() -> Color32 {
+    state().brand
+}
+pub fn brand_hover() -> Color32 {
+    state().brand_hover
+}
+pub fn shading() -> Color32 {
+    state().shading
+}
+pub fn row_shading() -> bool {
+    state().row_shading
+}
 pub fn warn() -> Color32 {
     accent()
 }
@@ -121,6 +179,21 @@ pub fn danger() -> Color32 {
 }
 pub fn ok() -> Color32 {
     text()
+}
+
+/// Scaled corner radius for cards, boxes and buttons. Returns 0 when corner roundness is 0.
+pub fn radius(base: u8) -> CornerRadius {
+    let r = state().corner_radius;
+    if r <= 0.0 {
+        return CornerRadius::ZERO;
+    }
+    CornerRadius::same((base as f32 * r / 8.0).round().clamp(0.0, 255.0) as u8)
+}
+
+/// Height of one setting row, following the text size and row-spacing preferences.
+pub fn row_height(base: f32) -> f32 {
+    let s = state();
+    (base + s.text_delta + s.row_delta).max(18.0)
 }
 
 /// Text colour roles, resolved against the palette at paint time so a theme switch recolours
@@ -149,17 +222,22 @@ impl Tone {
 }
 
 // ---------------------------------------------------------------------- fonts
-// Viewer uses 12 logical pixels (9 pt Consolas at 96 DPI); captions use Segoe UI Symbol.
 pub const SIZE: f32 = 12.0;
 pub const GLYPH_SIZE: f32 = 18.0;
 pub const CLOSE_GLYPH_SIZE: f32 = 20.0;
 
 pub fn base() -> FontId {
-    FontId::new(SIZE, FontFamily::Monospace)
+    FontId::new((SIZE + state().text_delta).max(8.0), FontFamily::Monospace)
 }
 pub fn bold() -> FontId {
     static BOLD: OnceLock<FontFamily> = OnceLock::new();
-    FontId::new(SIZE, BOLD.get_or_init(|| FontFamily::Name("bold".into())).clone())
+    let s = state();
+    let family = if s.bold_headings {
+        BOLD.get_or_init(|| FontFamily::Name("bold".into())).clone()
+    } else {
+        FontFamily::Monospace
+    };
+    FontId::new((SIZE + s.text_delta).max(8.0), family)
 }
 pub fn glyph(size: f32) -> FontId {
     static GLYPH: OnceLock<FontFamily> = OnceLock::new();
@@ -172,8 +250,6 @@ fn system_font(file: &str) -> Option<Vec<u8>> {
     std::fs::read(dir.join("Fonts").join(file)).ok()
 }
 
-/// The same faces on Linux, by fontconfig: Consolas where someone installed it, otherwise the
-/// desktop's monospace face (and its bold), and a symbol face for the glyphs.
 #[cfg(not(windows))]
 fn system_font(file: &str) -> Option<Vec<u8>> {
     let patterns: &[&str] = match file {
@@ -186,23 +262,33 @@ fn system_font(file: &str) -> Option<Vec<u8>> {
         let out = std::process::Command::new("fc-match").args(["--format", "%{file}", pattern]).output().ok()?;
         let path = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
         let family = pattern.split(':').next().unwrap_or_default();
-        // fc-match always answers; Consolas only counts when it really is Consolas.
         if family == "Consolas" && !path.to_string_lossy().to_lowercase().contains("consola") {
             continue;
         }
         let loadable = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ttf") || e.eq_ignore_ascii_case("otf"));
-        if loadable {
-            if let Ok(bytes) = std::fs::read(&path) {
-                return Some(bytes);
-            }
+        if loadable && let Ok(bytes) = std::fs::read(&path) {
+            return Some(bytes);
         }
     }
     None
 }
 
-/// Consolas (regular and bold) and Segoe UI Symbol from the Windows font folder, each falling
-/// back to egui's bundled fonts when the file is missing.
-pub fn install_fonts(ctx: &egui::Context) {
+/// Build (and cache) Consolas or a chosen installed family without compiling in egui's ~680 KB
+/// default fonts or loading the 2.4 MiB Segoe UI Symbol font on Windows (the gear icon is
+/// vector-painted and Consolas natively covers − and ×). Safe to call from a pre-boot thread
+/// before the egui context exists so disk I/O overlaps with OpenGL/window creation.
+pub fn build_fonts_for(family: &str) -> FontDefinitions {
+    static CACHE: Mutex<Option<(String, FontDefinitions)>> = Mutex::new(None);
+    if let Ok(guard) = CACHE.lock()
+        && let Some((cached, defs)) = guard.as_ref()
+        && cached.eq_ignore_ascii_case(family)
+    {
+        return defs.clone();
+    }
+
+    #[cfg(windows)]
+    let mut fonts = FontDefinitions::empty();
+    #[cfg(not(windows))]
     let mut fonts = FontDefinitions::default();
     let defaults_mono = fonts.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
     let defaults_prop = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
@@ -217,30 +303,90 @@ pub fn install_fonts(ctx: &egui::Context) {
     };
     let consolas = add("consolas", "consola.ttf");
     let consolas_bold = add("consolas-bold", "consolab.ttf");
+    #[cfg(windows)]
+    let stand_in: Option<&str> = if consolas {
+        None
+    } else {
+        [("segoe-ui", "segoeui.ttf"), ("tahoma", "tahoma.ttf"), ("arial", "arial.ttf")]
+            .into_iter()
+            .find_map(|(k, f)| add(k, f).then_some(k))
+    };
+    #[cfg(not(windows))]
+    let stand_in: Option<&str> = None;
+    #[cfg(not(windows))]
     let symbol = add("segoe-symbol", "seguisym.ttf");
+    #[cfg(windows)]
+    let symbol = false;
 
-    let chain = |first: Option<&str>, rest: &[String]| -> Vec<String> {
-        let mut v: Vec<String> = first.map(|f| vec![f.to_string()]).unwrap_or_default();
+    let custom = if family.eq_ignore_ascii_case(prefs::DEFAULT_FONT) {
+        None
+    } else {
+        super::fonts::find_family(family)
+    };
+    let custom_regular = custom.as_ref().and_then(|f| std::fs::read(&f.regular).ok()).map(|bytes| {
+        fonts.font_data.insert("selected".into(), Arc::new(FontData::from_owned(bytes)));
+        "selected"
+    });
+    let custom_bold = custom
+        .as_ref()
+        .and_then(|f| f.bold.as_ref())
+        .and_then(|p| std::fs::read(p).ok())
+        .map(|bytes| {
+            fonts.font_data.insert("selected-bold".into(), Arc::new(FontData::from_owned(bytes)));
+            "selected-bold"
+        });
+
+    let chain = |first: Option<&str>, fallback: Option<&str>, rest: &[String]| -> Vec<String> {
+        let mut v: Vec<String> = Vec::new();
+        if let Some(f) = first {
+            v.push(f.to_string());
+        }
+        if let Some(fb) = fallback
+            && first != Some(fb)
+        {
+            v.push(fb.to_string());
+        }
+        if let Some(si) = stand_in
+            && !v.iter().any(|s| s == si)
+        {
+            v.push(si.to_string());
+        }
+        rest.iter().for_each(|r| v.push(r.clone()));
         if symbol {
-            rest.iter().for_each(|r| v.push(r.clone()));
             v.push("segoe-symbol".into());
-        } else {
-            rest.iter().for_each(|r| v.push(r.clone()));
         }
         v
     };
-    let regular = chain(consolas.then_some("consolas"), &defaults_mono);
-    let bold_chain = chain(consolas_bold.then_some("consolas-bold").or(consolas.then_some("consolas")), &defaults_mono);
+
+    let regular = chain(custom_regular.or(consolas.then_some("consolas")), consolas.then_some("consolas"), &defaults_mono);
+    let bold_first = custom_bold
+        .or(custom_regular)
+        .or(consolas_bold.then_some("consolas-bold"))
+        .or(consolas.then_some("consolas"));
+    let bold_chain = chain(bold_first, consolas.then_some("consolas"), &defaults_mono);
     let glyphs = {
         let mut v: Vec<String> = if symbol { vec!["segoe-symbol".into()] } else { Vec::new() };
+        if consolas {
+            v.push("consolas".into());
+        } else if let Some(si) = stand_in {
+            v.push(si.into());
+        }
         v.extend(defaults_prop.iter().cloned());
         v
     };
+
     fonts.families.insert(FontFamily::Monospace, regular.clone());
     fonts.families.insert(FontFamily::Proportional, regular);
     fonts.families.insert(FontFamily::Name("bold".into()), bold_chain);
     fonts.families.insert(FontFamily::Name("glyph".into()), glyphs);
-    ctx.set_fonts(fonts);
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((family.to_string(), fonts.clone()));
+    }
+    fonts
+}
+
+pub fn install_fonts_for(ctx: &egui::Context, family: &str) {
+    ctx.set_fonts(build_fonts_for(family));
 }
 
 /// egui's own widgets (scroll bars, tooltips, text selection) in the current palette.
@@ -253,11 +399,11 @@ pub fn apply_visuals(ctx: &egui::Context) {
     v.window_stroke = Stroke::new(1.0, border());
     v.override_text_color = None;
     v.hyperlink_color = accent();
-    v.selection.bg_fill = SELECTED.gamma_multiply(0.35);
+    v.selection.bg_fill = brand().gamma_multiply(0.35);
     v.selection.stroke = Stroke::new(1.0, text());
     v.text_cursor.stroke = Stroke::new(1.0, text());
-    v.window_corner_radius = CornerRadius::ZERO;
-    v.menu_corner_radius = CornerRadius::ZERO;
+    v.window_corner_radius = radius(4);
+    v.menu_corner_radius = radius(4);
     for w in [
         &mut v.widgets.noninteractive,
         &mut v.widgets.inactive,
@@ -265,7 +411,7 @@ pub fn apply_visuals(ctx: &egui::Context) {
         &mut v.widgets.active,
         &mut v.widgets.open,
     ] {
-        w.corner_radius = CornerRadius::ZERO;
+        w.corner_radius = radius(4);
         w.fg_stroke.color = text();
     }
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, border());
@@ -278,15 +424,12 @@ pub fn apply_visuals(ctx: &egui::Context) {
     ctx.global_style_mut(|s| {
         s.interaction.selectable_labels = false;
         s.spacing.tooltip_width = 380.0;
-        // A solid bar beside the rows, like the WinForms AutoScroll viewport, not one floating over them.
         s.spacing.scroll = egui::style::ScrollStyle::solid();
         s.override_font_id = Some(base());
     });
 }
 
-/// Keeps the OS title bar of a secondary window (log, dialogs) in the palette, like
-/// `DwmSetWindowAttribute(DWMWA_USE_IMMERSIVE_DARK_MODE)`. The request is repeated over the
-/// first frames because a command sent while the native window is still being created is lost.
+/// Keeps the OS title bar of a secondary window (log, settings, dialogs) in the palette.
 #[derive(Default)]
 pub struct TitleTheme {
     sent: Option<bool>,
@@ -304,14 +447,20 @@ impl TitleTheme {
     }
 }
 
-/// The OS theme to request for windows that keep the OS title bar.
 pub fn system_theme() -> egui::SystemTheme {
     if is_dark() { egui::SystemTheme::Dark } else { egui::SystemTheme::Light }
 }
 
 // ---------------------------------------------------------------------- painting helpers
-/// Lays out `text` (wrapping at `wrap` when given) and paints it at `pos` aligned by `align`.
-pub fn paint_text(ui: &Ui, pos: egui::Pos2, align: Align2, text: &str, font: FontId, color: Color32, wrap: Option<f32>) -> Rect {
+pub fn paint_text(
+    ui: &Ui,
+    pos: egui::Pos2,
+    align: Align2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    wrap: Option<f32>,
+) -> Rect {
     let galley = match wrap {
         Some(w) => ui.painter().layout(text.to_owned(), font, color, w),
         None => ui.painter().layout_no_wrap(text.to_owned(), font, color),
@@ -321,13 +470,6 @@ pub fn paint_text(ui: &Ui, pos: egui::Pos2, align: Align2, text: &str, font: Fon
     rect
 }
 
-/// Height of `text` wrapped at `width`.
-pub fn text_height(ui: &Ui, text: &str, font: FontId, width: f32) -> f32 {
-    ui.painter().layout(text.to_owned(), font, Color32::WHITE, width).size().y
-}
-
-/// One-line text truncated with an ellipsis to fit `rect`, right- or left-aligned and centred
-/// vertically (WinForms `AutoEllipsis`).
 pub fn paint_truncated(ui: &Ui, rect: Rect, right: bool, text: &str, font: FontId, color: Color32) {
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width().max(1.0));
@@ -338,7 +480,6 @@ pub fn paint_truncated(ui: &Ui, rect: Rect, right: bool, text: &str, font: FontI
     ui.painter().galley(egui::pos2(x, y), galley, color);
 }
 
-/// A word-wrapped label that takes its natural height; returns its hover response.
 pub fn wrapped_label(ui: &mut Ui, text: &str, font: FontId, color: Color32, max_width: f32, margin: Margin) -> Response {
     let width = (ui.available_width() - margin.left as f32 - margin.right as f32).min(max_width).max(10.0);
     let galley = ui.painter().layout(text.to_owned(), font, color, width);
@@ -351,9 +492,14 @@ pub fn wrapped_label(ui: &mut Ui, text: &str, font: FontId, color: Color32, max_
     response
 }
 
-/// `Label: value` on one wrapped line, the label in `label_color` and everything after the first
-/// `": "` in `value_color`. A line without a separator is drawn entirely in `label_color`.
-pub fn key_value_label(ui: &mut Ui, line: &str, font: FontId, label_color: Color32, value_color: Color32, max_width: f32) -> Response {
+pub fn key_value_label(
+    ui: &mut Ui,
+    line: &str,
+    font: FontId,
+    label_color: Color32,
+    value_color: Color32,
+    max_width: f32,
+) -> Response {
     let width = ui.available_width().min(max_width).max(10.0);
     let galley = key_value_galley(ui, line, font, label_color, value_color, width);
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width().max(galley.size().x), galley.size().y), Sense::hover());
@@ -361,7 +507,6 @@ pub fn key_value_label(ui: &mut Ui, line: &str, font: FontId, label_color: Color
     response
 }
 
-/// The laid-out text of [`key_value_label`], for callers that position it themselves.
 pub fn key_value_galley(
     ui: &Ui,
     line: &str,
@@ -383,8 +528,7 @@ pub fn key_value_galley(
     ui.painter().layout_job(job)
 }
 
-/// Flat button in an exact rectangle: plate in the panel colour, grey border, red border on
-/// hover. Primary = solid red.
+/// Flat button in an exact rectangle: plate in the panel colour, border, accent border on hover.
 pub fn button_at(ui: &mut Ui, rect: Rect, label: &str, primary: bool, enabled: bool, font: FontId) -> Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let response = ui.interact(rect, ui.scope_id().with(("button", label)), sense);
@@ -395,17 +539,22 @@ pub fn button_at(ui: &mut Ui, rect: Rect, label: &str, primary: bool, enabled: b
 fn paint_button(ui: &Ui, rect: Rect, response: &Response, label: &str, primary: bool, enabled: bool, font: FontId) {
     let hovered = enabled && response.hovered();
     let pressed = enabled && response.is_pointer_button_down_on();
+    let brand_c = brand();
     let (fill, border_color, fg) = if !enabled {
-        // WinForms painted a disabled flat button on the panel plate with muted text.
         (panel_alt(), border(), muted())
     } else if primary {
-        (if pressed { ACCENT_DIM } else if hovered { HOVER } else { SELECTED }, SELECTED, Color32::WHITE)
+        (
+            if pressed { brand_c } else if hovered { brand_hover() } else { brand_c },
+            brand_c,
+            prefs::text_on(brand_c),
+        )
     } else {
-        (if pressed { panel() } else { panel_alt() }, if hovered { accent() } else { border() }, text())
+        (if pressed { title_hover() } else { panel_alt() }, if hovered { brand_hover() } else { border() }, text())
     };
+    let r = radius(6);
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::ZERO, fill);
-    painter.rect_stroke(rect, CornerRadius::ZERO, Stroke::new(1.0, border_color), StrokeKind::Inside);
+    painter.rect_filled(rect, r, fill);
+    painter.rect_stroke(rect, r, Stroke::new(1.0, border_color), StrokeKind::Inside);
     let galley = painter.layout_no_wrap(label.to_owned(), font, fg);
     let pos = rect.center() - galley.size() / 2.0;
     painter.galley(pos, galley, fg);
@@ -416,17 +565,13 @@ fn paint_button(ui: &Ui, rect: Rect, response: &Response, label: &str, primary: 
 pub enum Caption {
     Minimise,
     Close,
-    /// The theme button shows where it goes: a moon in light mode, a sun in dark mode.
-    Theme,
+    Settings,
 }
 
-// Same visible caption characters and symbol font as Roch Viewer.
 pub const GLYPH_MINIMISE: &str = "\u{2212}";
 pub const GLYPH_CLOSE: &str = "\u{00D7}";
-pub const GLYPH_SUN: &str = "\u{2600}";
+pub const GLYPH_SETTINGS: &str = "\u{2699}";
 
-/// Title-bar glyph button (minimise / close / theme): sits flat on the title bar until hovered,
-/// then lifts to grey, or to red for close, the way Windows does it.
 pub fn title_button(ui: &mut Ui, rect: Rect, caption: Caption) -> Response {
     let response = ui.interact(rect, ui.scope_id().with(("caption", caption as u8)), Sense::click());
     let hovered = response.hovered();
@@ -436,10 +581,8 @@ pub fn title_button(ui: &mut Ui, rect: Rect, caption: Caption) -> Response {
     painter.rect_filled(rect, CornerRadius::ZERO, fill);
     let fg = if hovered && close { Color32::WHITE } else { text() };
     match caption {
-        // Draw the common filled crescent instead of the font's outlined moon glyph.
-        Caption::Theme if !is_dark() => crate::ui::moon::paint(painter, rect, fg),
-        Caption::Theme => {
-            paint_text(ui, rect.center(), Align2::CENTER_CENTER, GLYPH_SUN, glyph(GLYPH_SIZE), fg, None);
+        Caption::Settings => {
+            paint_gear(painter, rect.center(), fg);
         }
         Caption::Minimise => {
             paint_text(ui, rect.center(), Align2::CENTER_CENTER, GLYPH_MINIMISE, glyph(GLYPH_SIZE), fg, None);
@@ -451,26 +594,52 @@ pub fn title_button(ui: &mut Ui, rect: Rect, caption: Caption) -> Response {
     response
 }
 
-/// The frame of a value box: panel plate with a 1 px grey border, red while focused.
-pub fn value_frame(focused: bool) -> egui::Frame {
-    egui::Frame::new()
-        .fill(panel_alt())
-        .stroke(Stroke::new(1.0, if focused { accent() } else { border() }))
-        .inner_margin(Margin { left: 5, right: 5, top: 4, bottom: 2 })
-        .corner_radius(CornerRadius::ZERO)
+fn paint_gear(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
+    painter.circle_stroke(center, 3.4, Stroke::new(1.4, color));
+    for tooth in 0..8 {
+        let angle = tooth as f32 * std::f32::consts::TAU / 8.0;
+        let dir = vec2(angle.cos(), angle.sin());
+        painter.line_segment([center + dir * 4.0, center + dir * 6.2], Stroke::new(1.8, color));
+    }
 }
 
-/// A typeable value in red on a panel plate with a 1 px grey border (the Roch GPU "ValueBox"),
-/// right-aligned. `enabled = false` greys it out and takes it out of the tab order;
-/// `read_only` keeps it selectable but not editable (the preview's `TextBox.ReadOnly`). The
-/// whole text is selected when the box gains focus, as `tb.SelectAll()` did.
+fn value_frame_with_fill(focused: bool, fill: Color32) -> egui::Frame {
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, if focused { accent() } else { border() }))
+        .inner_margin(Margin { left: 5, right: 5, top: 4, bottom: 2 })
+        .corner_radius(radius(4))
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn value_box(ui: &mut Ui, rect: Rect, id: egui::Id, text: &mut String, enabled: bool, read_only: bool, color: Color32) -> Response {
+pub fn value_box(
+    ui: &mut Ui,
+    rect: Rect,
+    id: egui::Id,
+    text: &mut String,
+    enabled: bool,
+    read_only: bool,
+    color: Color32,
+) -> Response {
+    value_box_filled(ui, rect, id, text, enabled, read_only, color, panel_alt())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn value_box_filled(
+    ui: &mut Ui,
+    rect: Rect,
+    id: egui::Id,
+    text: &mut String,
+    enabled: bool,
+    read_only: bool,
+    color: Color32,
+    fill: Color32,
+) -> Response {
     let focused = enabled && ui.memory(|m| m.has_focus(id));
     let mut make = |buffer: &mut dyn egui::TextBuffer| -> Response {
         let edit = egui::TextEdit::singleline(buffer)
             .id(id)
-            .frame(value_frame(focused))
+            .frame(value_frame_with_fill(focused, fill))
             .font(base())
             .text_color(color)
             .align(Align2::RIGHT_CENTER)
@@ -495,17 +664,18 @@ pub fn value_box(ui: &mut Ui, rect: Rect, id: egui::Id, text: &mut String, enabl
     response
 }
 
-/// Flat radio button; the checked one reads in the brand red.
+/// Flat radio button; the checked one reads in the brand accent.
 pub fn radio(ui: &mut Ui, label: &str, checked: bool, enabled: bool) -> Response {
     let galley = ui.painter().layout_no_wrap(label.to_owned(), base(), text());
     let size = vec2(16.0 + galley.size().x, galley.size().y.max(16.0));
     let (rect, response) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
-    let fg = if !enabled { muted() } else if checked { SELECTED } else { text() };
+    let brand_c = brand();
+    let fg = if !enabled { muted() } else if checked { brand_c } else { text() };
     let center = egui::pos2(rect.min.x + 6.5, rect.center().y);
     let painter = ui.painter();
-    painter.circle_stroke(center, 5.5, Stroke::new(1.0, if checked { SELECTED } else { fg }));
+    painter.circle_stroke(center, 5.5, Stroke::new(1.0, if checked { brand_c } else { fg }));
     if checked {
-        painter.circle_filled(center, 3.0, if enabled { SELECTED } else { muted() });
+        painter.circle_filled(center, 3.0, if enabled { brand_c } else { muted() });
     }
     let pos = egui::pos2(rect.min.x + 16.0, rect.center().y - galley.size().y / 2.0);
     painter.galley_with_override_text_color(pos, galley, fg);
@@ -518,7 +688,7 @@ pub fn section_frame() -> egui::Frame {
         .fill(panel())
         .stroke(Stroke::new(1.0, border()))
         .inner_margin(Margin { left: 10, right: 10, top: 3, bottom: 4 })
-        .corner_radius(CornerRadius::ZERO)
+        .corner_radius(radius(8))
 }
 
 /// A 1 px horizontal rule across the available width.
@@ -535,5 +705,19 @@ mod tests {
     fn hex_decodes_rgb() {
         assert_eq!(hex(0xD0343A), Color32::from_rgb(0xD0, 0x34, 0x3A));
         assert_eq!(CLOSE_HOVER, Color32::from_rgb(0xC4, 0x2B, 0x1C));
+    }
+
+    #[test]
+    fn custom_prefs_update_palette_and_metrics() {
+        let mut p = Prefs::default();
+        p.light.accent = hex(0x1F6FEB);
+        p.corner_radius = 8.0;
+        p.row_delta = 4.0;
+        set_state(ThemeState::from_prefs(&p, false));
+        assert_eq!(brand(), hex(0x1F6FEB));
+        assert_eq!(radius(6), CornerRadius::same(6));
+        assert_eq!(row_height(26.0), 30.0);
+        // Restore default so other tests see clean state.
+        set_state(ThemeState::default_light());
     }
 }

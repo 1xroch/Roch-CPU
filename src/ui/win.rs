@@ -58,7 +58,7 @@ pub fn work_area_at(x: i32, y: i32) -> Option<(i32, i32, i32, i32)> {
     }
 }
 
-/// Opens a URL in the default browser (`Process.Start` with `UseShellExecute`). Errors are ignored.
+/// Opens a URL or folder in the default shell handler (`Process.Start` with `UseShellExecute`).
 #[cfg(windows)]
 pub fn open_url(url: &str) {
     let (verb, file) = (wide("open"), wide(url));
@@ -73,6 +73,128 @@ pub fn open_url(url: &str) {
             SW_SHOWNORMAL,
         );
     }
+}
+
+/// Whether Windows Apps are currently set to dark mode (`AppsUseLightTheme == 0`).
+#[cfg(windows)]
+pub fn system_dark() -> bool {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    };
+    let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let value_name = wide("AppsUseLightTheme");
+    let mut hkey: HKEY = std::ptr::null_mut();
+    // SAFETY: NUL-terminated UTF-16 strings; plain read-only registry lookup.
+    unsafe {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != ERROR_SUCCESS {
+            return false;
+        }
+        let mut data = 1u32;
+        let mut data_len = std::mem::size_of::<u32>() as u32;
+        let mut val_type = 0u32;
+        let status = RegQueryValueExW(
+            hkey,
+            value_name.as_ptr(),
+            std::ptr::null(),
+            &mut val_type,
+            &mut data as *mut u32 as *mut u8,
+            &mut data_len,
+        );
+        RegCloseKey(hkey);
+        status == ERROR_SUCCESS && val_type == REG_DWORD && data == 0
+    }
+}
+
+/// Trim unused pages from the process working set (e.g. when minimised or after startup settles).
+#[cfg(windows)]
+pub fn trim_working_set() {
+    use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: GetCurrentProcess returns the current-process pseudo-handle.
+    unsafe {
+        K32EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
+/// Apply window opacity (`0.3..=1.0`) to every visible top-level window on the UI thread, and keep
+/// DWM native title bars on child windows aligned with `dark`.
+#[cfg(windows)]
+pub fn apply_process_window_style(opacity: f32, dark: bool) {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmGetWindowAttribute, DwmSetWindowAttribute,
+    };
+    use windows_sys::Win32::Graphics::Gdi::{RDW_FRAME, RDW_INVALIDATE, RedrawWindow};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumThreadWindows, GWL_EXSTYLE, GWL_STYLE, GetWindowLongW, IsWindowVisible, LWA_ALPHA,
+        SetLayeredWindowAttributes, SetWindowLongW, WS_CAPTION, WS_EX_LAYERED,
+    };
+
+    const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
+
+    struct State {
+        alpha: u8,
+        dark: bool,
+    }
+
+    unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> i32 {
+        // SAFETY: lparam points to `State` on the stack for the duration of EnumThreadWindows.
+        let state = unsafe { &*(lparam as *const State) };
+        let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+        let ex = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+        // Apply opacity to top-level visible windows.
+        if unsafe { IsWindowVisible(hwnd) } != 0 {
+            if state.alpha < 255 {
+                if (ex & WS_EX_LAYERED) == 0 {
+                    unsafe { SetWindowLongW(hwnd, GWL_EXSTYLE, (ex | WS_EX_LAYERED) as i32) };
+                }
+                unsafe { SetLayeredWindowAttributes(hwnd, 0, state.alpha, LWA_ALPHA) };
+            } else if (ex & WS_EX_LAYERED) != 0 {
+                unsafe { SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA) };
+                unsafe { SetWindowLongW(hwnd, GWL_EXSTYLE, (ex & !WS_EX_LAYERED) as i32) };
+            }
+        }
+        // Sync native DWM title bar on decorated child windows (Settings, Log, Per-Core, CO).
+        if (style & WS_CAPTION) == WS_CAPTION {
+            let mut current: i32 = 0;
+            let got = unsafe {
+                DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+                    &mut current as *mut i32 as *mut _,
+                    4,
+                )
+            };
+            let want: i32 = state.dark.into();
+            if got == 0 && (current != 0) != state.dark {
+                let hr = unsafe {
+                    DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+                        &want as *const i32 as *const _,
+                        4,
+                    )
+                };
+                if hr == 0 && unsafe { IsWindowVisible(hwnd) } != 0 {
+                    let nudge: u32 = if state.dark { 0x0020_2020 } else { 0x00FF_FFFF };
+                    let default = DWMWA_COLOR_DEFAULT;
+                    unsafe {
+                        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR as u32, &nudge as *const u32 as *const _, 4);
+                        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR as u32, &default as *const u32 as *const _, 4);
+                        let _ = RedrawWindow(hwnd, std::ptr::null(), std::ptr::null_mut(), RDW_FRAME | RDW_INVALIDATE);
+                    }
+                }
+            }
+        }
+        1
+    }
+
+    let alpha = (opacity.clamp(0.3, 1.0) * 255.0).round() as u8;
+    let state = State { alpha, dark };
+    // SAFETY: callback reads `state` synchronously during EnumThreadWindows.
+    unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(visit), &state as *const State as LPARAM) };
 }
 
 /// The argument that runs this executable as the Yes/No prompt (Linux).
@@ -102,7 +224,7 @@ pub fn work_area_at(_x: i32, _y: i32) -> Option<(i32, i32, i32, i32)> {
     None
 }
 
-/// Opens a URL with the desktop's handler. Errors are ignored; the child is reaped in the background.
+/// Opens a URL or folder with the desktop's handler. Errors are ignored; the child is reaped in the background.
 #[cfg(not(windows))]
 pub fn open_url(url: &str) {
     if let Ok(mut child) = std::process::Command::new("xdg-open")
@@ -117,6 +239,17 @@ pub fn open_url(url: &str) {
         });
     }
 }
+
+#[cfg(not(windows))]
+pub fn system_dark() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn trim_working_set() {}
+
+#[cfg(not(windows))]
+pub fn apply_process_window_style(_opacity: f32, _dark: bool) {}
 
 /// `--confirm-dialog <warning|question> <caption> <text>`: a small window with the text and
 /// Yes/No. Exit code 0 is Yes, 1 is No or closed. On a warning, No has the focus, as

@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -16,7 +16,9 @@ use super::curve_optimizer::CurveOptimizerDialog;
 use super::log_window::{self, LogBuffer, LogWindow};
 use super::model::UiModel;
 use super::per_core::PerCoreDialog;
+use super::prefs::{Prefs, ThemeMode};
 use super::preview::PreviewOptions;
+use super::settings_window::SettingsWindow;
 use super::text::{self, APP_NAME, APP_VERSION};
 use super::theme::{self, Caption, Tone};
 use super::win::{self, Prompt};
@@ -33,12 +35,132 @@ const SLOW_REFRESH: Duration = Duration::from_millis(3000);
 const RESULT_HOLD: Duration = Duration::from_secs(10);
 const RAILS: [&str; 3] = ["VDD", "VDDQ", "VPP"];
 
+/// Work dispatched to the single persistent background polling thread (avoids spawning a new OS
+/// thread every second).
+enum PollReq {
+    Live,
+    Slow(Vec<String>),
+    Bclk,
+}
+
+fn spawn_poll_worker(
+    model: Arc<dyn UiModel>,
+    applying: Arc<AtomicBool>,
+    live_busy: Arc<AtomicBool>,
+    bclk_busy: Arc<AtomicBool>,
+    tx: Sender<Event>,
+    ctx: egui::Context,
+) -> Option<Sender<PollReq>> {
+    let (req_tx, req_rx) = channel::<PollReq>();
+    let _ = std::thread::Builder::new()
+        .name("RochCPU poll".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let mut last_live: Option<(Option<i32>, Option<i32>, Option<i32>)> = None;
+            while let Ok(req) = req_rx.recv() {
+                match req {
+                    PollReq::Live => {
+                        let mut changed = false;
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            if !applying.load(Ordering::SeqCst) {
+                                let (temp_c, power_w, vcore_v) = model.read_cpu_telemetry();
+                                let key = (
+                                    temp_c,
+                                    power_w.map(|w| (w * 10.0).round() as i32),
+                                    vcore_v.map(|v| (v * 1000.0).round() as i32),
+                                );
+                                if last_live != Some(key) {
+                                    last_live = Some(key);
+                                    changed = true;
+                                    let _ = tx.send(Event::LiveTelemetry { temp_c, power_w, vcore_v });
+                                }
+                            }
+                        }));
+                        live_busy.store(false, Ordering::SeqCst);
+                        if changed {
+                            ctx.request_repaint_after(Duration::from_millis(1));
+                        }
+                    }
+                    PollReq::Slow(ids) => {
+                        let mut sent = false;
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let mut refreshed = Vec::with_capacity(ids.len());
+                            for id in &ids {
+                                if applying.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                model.refresh(id);
+                                if let Some(fresh) = model.setting(id) {
+                                    refreshed.push(fresh);
+                                }
+                            }
+                            if !applying.load(Ordering::SeqCst) && !refreshed.is_empty() {
+                                sent = true;
+                                let _ = tx.send(Event::SlowRefreshed { rows: refreshed });
+                            }
+                        }));
+                        bclk_busy.store(false, Ordering::SeqCst);
+                        if sent {
+                            ctx.request_repaint_after(Duration::from_millis(1));
+                        }
+                    }
+                    PollReq::Bclk => {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            if !applying.load(Ordering::SeqCst) {
+                                model.measure_bclk();
+                            }
+                        }));
+                        bclk_busy.store(false, Ordering::SeqCst);
+                        ctx.request_repaint_after(Duration::from_millis(1));
+                    }
+                }
+            }
+        });
+    Some(req_tx)
+}
+
+/// Downscale the 256 px mark icon to 48 px with a simple box average so the title-bar texture uses
+/// 9 KiB of VRAM instead of 341 KiB (with mipmaps), while staying sharp at up to 200% DPI.
+fn make_mark_image(icon: &IconData) -> egui::ColorImage {
+    let (sw, sh) = (icon.width as usize, icon.height as usize);
+    if sw <= 48 || sh <= 48 || icon.rgba.len() < sw * sh * 4 {
+        return egui::ColorImage::from_rgba_unmultiplied([sw, sh], &icon.rgba);
+    }
+    let (dw, dh) = (48usize, 48usize);
+    let mut out = vec![0u8; dw * dh * 4];
+    for dy in 0..dh {
+        let y0 = dy * sh / dh;
+        let y1 = ((dy + 1) * sh / dh).max(y0 + 1).min(sh);
+        for dx in 0..dw {
+            let x0 = dx * sw / dw;
+            let x1 = ((dx + 1) * sw / dw).max(x0 + 1).min(sw);
+            let mut sum = [0u32; 4];
+            let mut count = 0u32;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let off = (y * sw + x) * 4;
+                    for c in 0..4 {
+                        sum[c] += icon.rgba[off + c] as u32;
+                    }
+                    count += 1;
+                }
+            }
+            let dst = (dy * dw + dx) * 4;
+            for c in 0..4 {
+                out[dst + c] = (sum[c] / count.max(1)) as u8;
+            }
+        }
+    }
+    egui::ColorImage::from_rgba_unmultiplied([dw, dh], &out)
+}
+
 /// Messages from worker threads back to the window.
 enum Event {
     Initialized,
     RowApplied { id: String, ok: bool, ignored: bool },
     RestoreReadback,
     SlowRefreshed { rows: Vec<Setting> },
+    LiveTelemetry { temp_c: Option<i32>, power_w: Option<f64>, vcore_v: Option<f64> },
     HardwareDone { status: String, error: bool },
 }
 
@@ -80,6 +202,91 @@ enum Phase {
 struct Section {
     group: SettingGroup,
     ids: Vec<String>,
+}
+
+/// Background work started before `eframe::run_native` creates the Win32/OpenGL window so
+/// driver open, CPU/SMBus/Super I/O probing and font loading overlap with GL initialization.
+pub(crate) struct PreBoot {
+    prefs: Prefs,
+    log: Arc<LogBuffer>,
+    tx: Sender<Event>,
+    rx: Receiver<Event>,
+    repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+    fonts_thread: Option<std::thread::JoinHandle<()>>,
+    started_init: bool,
+}
+
+impl PreBoot {
+    pub(crate) fn start(model: Arc<dyn UiModel>, preview: Option<&PreviewOptions>) -> Self {
+        let prefs = match preview {
+            Some(opts) => Prefs {
+                theme: if opts.dark { ThemeMode::Dark } else { ThemeMode::Light },
+                ..Prefs::default()
+            },
+            None => Prefs::load(),
+        };
+        let font_family = prefs.font_family.clone();
+        let fonts_thread = std::thread::Builder::new()
+            .name("RochCPU fonts".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let _ = theme::build_fonts_for(&font_family);
+            })
+            .ok();
+
+        let (tx, rx) = channel();
+        let log = Arc::new(LogBuffer::default());
+        let repaint_ctx: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
+        let started_init = preview.is_none();
+
+        if started_init {
+            let dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| format!("{}{}", d.display(), std::path::MAIN_SEPARATOR)))
+                .unwrap_or_default();
+            log.append(&format!("{APP_NAME} {APP_VERSION} starting from {dir}"));
+            {
+                let (log_cb, repaint) = (log.clone(), repaint_ctx.clone());
+                model.subscribe_log(Arc::new(move |m: &str| {
+                    log_cb.append(m);
+                    if let Ok(guard) = repaint.lock()
+                        && let Some(ctx) = guard.as_ref()
+                    {
+                        ctx.request_repaint_after(Duration::from_millis(1));
+                    }
+                }));
+            }
+            let (tx_init, log_init, repaint_init) = (tx.clone(), log.clone(), repaint_ctx.clone());
+            let _ = std::thread::Builder::new()
+                .name("RochCPU init".into())
+                .spawn(move || {
+                    // A panic here must still finish start-up: without Initialized the window would
+                    // stay blank with every control disabled and no explanation.
+                    if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| model.initialize())) {
+                        let msg = panic
+                            .downcast_ref::<String>()
+                            .cloned()
+                            .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                            .unwrap_or_else(|| "unknown error".into());
+                        log_init.append(&format!(
+                            "Start-up failed: {msg}. Hardware detected before the failure is shown."
+                        ));
+                    }
+                    let _ = tx_init.send(Event::Initialized);
+                    if let Ok(guard) = repaint_init.lock()
+                        && let Some(ctx) = guard.as_ref()
+                    {
+                        ctx.request_repaint();
+                    }
+                });
+        }
+
+        Self { prefs, log, tx, rx, repaint_ctx, fonts_thread, started_init }
+    }
+
+    pub(crate) fn always_on_top(&self) -> bool {
+        self.prefs.always_on_top
+    }
 }
 
 pub struct MainWindow {
@@ -134,15 +341,35 @@ pub struct MainWindow {
     per_core_enabled: bool,
     per_core_text: String,
     bclk_busy: Arc<AtomicBool>,
+    live_busy: Arc<AtomicBool>,
+    poll_tx: Option<Sender<PollReq>>,
+    live_temp_c: Option<i32>,
+    live_power_w: Option<f64>,
+    live_vcore_v: Option<f64>,
+    minimized: bool,
+    startup_trimmed: bool,
+    ready_at: Option<Instant>,
     /// When the slow refresh last ran; `None` while it is stopped.
     last_tick: Option<Instant>,
+    /// When the 1 s CPU temp/power/Vcore refresh last ran; `None` while stopped.
+    last_live_tick: Option<Instant>,
     focused: Option<BoxKey>,
     focused_now: Option<BoxKey>,
     box_ids: HashSet<Id>,
 
     per_core: Option<PerCoreDialog>,
     curve: Option<CurveOptimizerDialog>,
-    visuals_dark: Option<bool>,
+    prefs: Prefs,
+    applied_font: String,
+    applied_dark: bool,
+    applied_on_top: bool,
+    applied_opacity: f32,
+    settings_window: SettingsWindow,
+    save_due: Option<Instant>,
+    last_system_check: Instant,
+    window_style_dirty: bool,
+    window_style_settle: u8,
+    last_children_mask: u8,
     fit_pending: u8,
     /// Theme, minimise and close buttons; kept out of the resize border, as WinForms' child
     /// buttons were never part of the form's WM_NCHITTEST area.
@@ -151,26 +378,48 @@ pub struct MainWindow {
 }
 
 impl MainWindow {
-    pub fn new(cc: &eframe::CreationContext<'_>, model: Arc<dyn UiModel>, preview: Option<PreviewOptions>, icon: Arc<IconData>) -> Self {
+    pub(crate) fn new(
+        cc: &eframe::CreationContext<'_>,
+        model: Arc<dyn UiModel>,
+        preview: Option<PreviewOptions>,
+        icon: Arc<IconData>,
+        mut preboot: PreBoot,
+    ) -> Self {
         let ctx = cc.egui_ctx.clone();
-        theme::install_fonts(&ctx);
-        ctx.set_theme(egui::ThemePreference::Light);
-        theme::apply_visuals(&ctx);
-        let mark = {
-            let image = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
-            let options = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
-            Some(ctx.load_texture("mark", image, options))
-        };
-        let (tx, rx) = channel();
-        let log = Arc::new(LogBuffer::default());
-        if preview.is_none() {
-            let (log, repaint) = (log.clone(), ctx.clone());
-            model.subscribe_log(Arc::new(move |m: &str| {
-                log.append(m);
-                repaint.request_repaint();
-            }));
+        if let Some(handle) = preboot.fonts_thread.take() {
+            let _ = handle.join();
         }
-        Self {
+        let prefs = preboot.prefs;
+        let dark = prefs.theme.is_dark(prefs.theme == ThemeMode::System && win::system_dark());
+        theme::install_fonts_for(&ctx, &prefs.font_family);
+        ctx.set_theme(egui::ThemePreference::Light);
+        theme::apply_prefs(&ctx, &prefs, dark);
+        ctx.set_zoom_factor(prefs.ui_scale);
+        let mark = {
+            let image = make_mark_image(&icon);
+            Some(ctx.load_texture("mark", image, egui::TextureOptions::LINEAR))
+        };
+        let (tx, rx, log) = (preboot.tx, preboot.rx, preboot.log);
+        let applying_flag = Arc::new(AtomicBool::new(false));
+        let bclk_busy = Arc::new(AtomicBool::new(false));
+        let live_busy = Arc::new(AtomicBool::new(false));
+        let poll_tx = if preview.is_none() {
+            spawn_poll_worker(
+                model.clone(),
+                applying_flag.clone(),
+                live_busy.clone(),
+                bclk_busy.clone(),
+                tx.clone(),
+                ctx.clone(),
+            )
+        } else {
+            None
+        };
+        if let Ok(mut guard) = preboot.repaint_ctx.lock() {
+            *guard = Some(ctx.clone());
+        }
+        let phase = if preboot.started_init { Phase::Initializing } else { Phase::Starting };
+        let mut win = Self {
             model,
             ctx,
             preview,
@@ -180,7 +429,7 @@ impl MainWindow {
             log_window: LogWindow::default(),
             icon,
             mark,
-            phase: Phase::Starting,
+            phase,
             title: APP_NAME.into(),
             header: Header::default(),
             settings: Vec::new(),
@@ -202,7 +451,7 @@ impl MainWindow {
             has_memory_section: false,
             status: (String::new(), false),
             applying: false,
-            applying_flag: Arc::new(AtomicBool::new(false)),
+            applying_flag,
             close_when_done: false,
             controls_enabled: true,
             typed_while_applying: HashMap::new(),
@@ -210,18 +459,41 @@ impl MainWindow {
             reset_enabled: false,
             per_core_enabled: false,
             per_core_text: "Per-Core Ratio Table".into(),
-            bclk_busy: Arc::new(AtomicBool::new(false)),
+            bclk_busy,
+            live_busy,
+            poll_tx,
+            live_temp_c: None,
+            live_power_w: None,
+            live_vcore_v: None,
+            minimized: false,
+            startup_trimmed: false,
+            ready_at: None,
             last_tick: None,
+            last_live_tick: None,
             focused: None,
             focused_now: None,
             box_ids: HashSet::new(),
             per_core: None,
             curve: None,
-            visuals_dark: Some(theme::is_dark()),
+            applied_font: prefs.font_family.clone(),
+            applied_dark: dark,
+            applied_on_top: prefs.always_on_top,
+            applied_opacity: prefs.opacity,
+            prefs,
+            settings_window: SettingsWindow::default(),
+            save_due: None,
+            last_system_check: Instant::now(),
+            window_style_dirty: true,
+            window_style_settle: 0,
+            last_children_mask: 0,
             fit_pending: 0,
             caption_rect: None,
             scroll_pending: 0,
-        }
+        };
+        // If background initialization already finished while the GL context was being created,
+        // populate the rows right now so the very first frame renders ready.
+        win.drain_events();
+        win
     }
 
     fn is_preview(&self) -> bool {
@@ -277,6 +549,10 @@ impl MainWindow {
         self.apply_enabled = false;
         self.reset_enabled = false;
         self.per_core_enabled = false;
+        let (temp_c, power_w, vcore_v) = self.model.read_cpu_telemetry();
+        self.live_temp_c = temp_c;
+        self.live_power_w = power_w;
+        self.live_vcore_v = vcore_v;
         self.build_rows();
         self.set_status("UI preview - no hardware access", false);
         self.append_log("UI preview: hardware model, drivers and refresh timers are not initialized.");
@@ -362,6 +638,7 @@ impl MainWindow {
         self.reset_enabled = true;
         self.set_status(format!("Ready  \u{00B7}  {}", m.driver_status()), false);
         self.phase = Phase::Ready;
+        self.ready_at = Some(Instant::now());
         // ROCHCPU_OPEN_PER_CORE=1 opens the per-core table once ready: for checking that window
         // on a machine without a mouse to drive, and for screenshots.
         if std::env::var_os("ROCHCPU_OPEN_PER_CORE").is_some() && self.per_core_enabled {
@@ -369,8 +646,14 @@ impl MainWindow {
         }
 
         self.last_tick = Some(Instant::now());
+        self.last_live_tick = Some(Instant::now());
+        if self.model.is_amd() {
+            // Measure BCLK once at start-up on AMD instead of repeating a busy-spin every 3 s.
+            self.refresh_bclk();
+        }
         self.slow_tick();
-        self.fit_pending = 2;
+        self.live_tick();
+        self.fit_pending = 1;
     }
 
     /// One compact line per available setting; every row remains accessible through the viewport.
@@ -494,6 +777,15 @@ impl MainWindow {
                         self.apply_slow_refresh(rows);
                     }
                 }
+                Event::LiveTelemetry { temp_c, power_w, vcore_v } => {
+                    self.live_temp_c = temp_c;
+                    if let Some(w) = power_w {
+                        self.live_power_w = Some(w);
+                    }
+                    if let Some(v) = vcore_v {
+                        self.live_vcore_v = Some(v);
+                    }
+                }
                 Event::HardwareDone { status, error } => {
                     self.set_status(status, error);
                     self.set_controls_enabled(true);
@@ -501,9 +793,15 @@ impl MainWindow {
                     self.applying = false;
                     self.applying_flag.store(false, Ordering::SeqCst);
                     self.last_tick = Some(Instant::now());
+                    self.last_live_tick = Some(Instant::now());
                     if self.close_when_done {
                         self.close_when_done = false;
                         self.ctx.send_viewport_cmd(ViewportCommand::Close);
+                    } else {
+                        if self.settings.iter().any(|s| s.id == "bclk" && s.available && !s.read_only()) {
+                            self.refresh_bclk();
+                        }
+                        self.live_tick();
                     }
                 }
             }
@@ -520,9 +818,28 @@ impl MainWindow {
         }
     }
 
+    /// Reads CPU package temperature, power draw, and Vcore off the UI thread.
+    fn live_tick(&mut self) {
+        if self.is_preview()
+            || self.applying
+            || self.minimized
+            || !self.prefs.show_cpu_telemetry
+            || (self.model.intel().is_none() && self.model.amd().is_none())
+        {
+            return;
+        }
+        if let Some(poll_tx) = &self.poll_tx
+            && !self.live_busy.swap(true, Ordering::SeqCst)
+        {
+            if poll_tx.send(PollReq::Live).is_err() {
+                self.live_busy.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ slow refresh
     fn slow_tick(&mut self) {
-        if self.is_preview() || self.applying {
+        if self.is_preview() || self.applying || self.minimized {
             return;
         }
         if self.model.is_amd() {
@@ -535,7 +852,8 @@ impl MainWindow {
         self.apply_bclk_reading();
 
         // Collect board and untouched voltage rows to re-read off the UI thread so slow Super I/O
-        // or Linux helper round-trips never stall rendering.
+        // or Linux helper round-trips never stall rendering. BCLK is measured on startup and after
+        // Apply/Reset rather than busy-spinning P-core 0 at THREAD_PRIORITY_HIGHEST every 3 s.
         let mut ids: Vec<String> = Vec::new();
         for s in &self.settings {
             if !s.available || !self.rows.contains(&s.id) {
@@ -559,36 +877,15 @@ impl MainWindow {
                 _ => {}
             }
         }
-        if !self.bclk_busy.swap(true, Ordering::SeqCst) {
-            let (model, busy, applying, tx, ctx) = (
-                self.model.clone(),
-                self.bclk_busy.clone(),
-                self.applying_flag.clone(),
-                self.tx.clone(),
-                self.ctx.clone(),
-            );
-            std::thread::spawn(move || {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if !applying.load(Ordering::SeqCst) {
-                        model.measure_bclk();
-                    }
-                    let mut refreshed = Vec::with_capacity(ids.len());
-                    for id in &ids {
-                        if applying.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        model.refresh(id);
-                        if let Some(fresh) = model.setting(id) {
-                            refreshed.push(fresh);
-                        }
-                    }
-                    if !applying.load(Ordering::SeqCst) {
-                        let _ = tx.send(Event::SlowRefreshed { rows: refreshed });
-                    }
-                }));
-                busy.store(false, Ordering::SeqCst);
-                ctx.request_repaint();
-            });
+        if ids.is_empty() {
+            return;
+        }
+        if let Some(poll_tx) = &self.poll_tx
+            && !self.bclk_busy.swap(true, Ordering::SeqCst)
+        {
+            if poll_tx.send(PollReq::Slow(ids)).is_err() {
+                self.bclk_busy.store(false, Ordering::SeqCst);
+            }
         }
     }
 
@@ -629,18 +926,17 @@ impl MainWindow {
         }
     }
 
-    /// Starts a base-clock measurement on a worker and shows the last finished one.
+    /// Starts a one-shot base-clock measurement on the poll worker and shows the last finished one.
     fn refresh_bclk(&mut self) {
         if self.is_preview() {
             return;
         }
-        if !self.bclk_busy.swap(true, Ordering::SeqCst) {
-            let (model, busy, ctx) = (self.model.clone(), self.bclk_busy.clone(), self.ctx.clone());
-            std::thread::spawn(move || {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| model.measure_bclk()));
-                busy.store(false, Ordering::SeqCst);
-                ctx.request_repaint();
-            });
+        if let Some(poll_tx) = &self.poll_tx
+            && !self.bclk_busy.swap(true, Ordering::SeqCst)
+        {
+            if poll_tx.send(PollReq::Bclk).is_err() {
+                self.bclk_busy.store(false, Ordering::SeqCst);
+            }
         }
         self.apply_bclk_reading();
     }
@@ -666,12 +962,12 @@ impl MainWindow {
         }
     }
 
-    /// AMD: measured base clock.
+    /// AMD: display the last measured base clock (measured at start-up and after Apply/Reset).
     fn amd_tick(&mut self) {
         if self.is_preview() {
             return;
         }
-        self.refresh_bclk();
+        self.apply_bclk_reading();
     }
 
     // ------------------------------------------------------------------ apply
@@ -719,12 +1015,19 @@ impl MainWindow {
         self.last_tick = None;
         self.set_controls_enabled(false);
         self.set_status(busy_text, false);
-        let (model, tx, log, ctx, busy) = (self.model.clone(), self.tx.clone(), self.log.clone(), self.ctx.clone(), self.bclk_busy.clone());
+        let (model, tx, log, ctx, busy, live_busy) = (
+            self.model.clone(),
+            self.tx.clone(),
+            self.log.clone(),
+            self.ctx.clone(),
+            self.bclk_busy.clone(),
+            self.live_busy.clone(),
+        );
         std::thread::spawn(move || {
-            // A base-clock measurement started by the last refresh may still be in flight, and it
-            // owns the same fixed counters this is about to measure with. Let it finish.
+            // A base-clock measurement or live Vcore read started by the last refresh may still
+            // be in flight; let it finish so it never overlaps with hardware writes/verification.
             for _ in 0..40 {
-                if !busy.load(Ordering::SeqCst) {
+                if !busy.load(Ordering::SeqCst) && !live_busy.load(Ordering::SeqCst) {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(25));
@@ -1081,9 +1384,45 @@ impl MainWindow {
         }
     }
 
-    fn toggle_theme(&mut self) {
-        if let Err(e) = theme::toggle() {
-            self.append_log(&format!("Theme preference could not be saved: {e}"));
+    fn open_settings(&mut self) {
+        let outer = self.ctx.input(|i| i.viewport().outer_rect);
+        self.settings_window.open_or_focus(&self.ctx, outer);
+        self.window_style_dirty = true;
+    }
+
+    fn apply_prefs(&mut self, ctx: &egui::Context, schedule_save: bool) {
+        let dark = self.prefs.theme.is_dark(self.prefs.theme == ThemeMode::System && win::system_dark());
+        if !self.applied_font.eq_ignore_ascii_case(&self.prefs.font_family) {
+            theme::install_fonts_for(ctx, &self.prefs.font_family);
+            self.applied_font = self.prefs.font_family.clone();
+        }
+        theme::apply_prefs(ctx, &self.prefs, dark);
+        if (ctx.zoom_factor() - self.prefs.ui_scale).abs() > 0.001 {
+            ctx.set_zoom_factor(self.prefs.ui_scale);
+        }
+        if self.applied_on_top != self.prefs.always_on_top {
+            self.applied_on_top = self.prefs.always_on_top;
+            let level = if self.prefs.always_on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
+        }
+        if self.applied_dark != dark || (self.applied_opacity - self.prefs.opacity).abs() > 0.001 {
+            self.applied_dark = dark;
+            self.applied_opacity = self.prefs.opacity;
+            self.window_style_dirty = true;
+        }
+        if schedule_save && !self.is_preview() {
+            self.save_due = Some(Instant::now() + Duration::from_millis(400));
+        }
+        ctx.request_repaint();
+    }
+
+    fn flush_prefs_save(&mut self) {
+        if self.is_preview() || self.save_due.is_none() {
+            return;
+        }
+        self.save_due = None;
+        if let Err(e) = self.prefs.save() {
+            self.append_log(&format!("Settings could not be saved: {e}"));
         }
     }
 
@@ -1133,22 +1472,25 @@ impl MainWindow {
 
         let close_rect = Rect::from_min_size(pos2(rect.max.x - 44.0, rect.min.y), vec2(44.0, TITLE_HEIGHT));
         let min_rect = close_rect.translate(vec2(-44.0, 0.0));
-        let theme_rect = Rect::from_min_size(pos2(min_rect.min.x - 36.0, rect.min.y), vec2(36.0, TITLE_HEIGHT));
-        self.caption_rect = Some(theme_rect.union(close_rect));
+        let settings_rect = Rect::from_min_size(pos2(min_rect.min.x - 36.0, rect.min.y), vec2(36.0, TITLE_HEIGHT));
+        self.caption_rect = Some(settings_rect.union(close_rect));
         if theme::title_button(ui, close_rect, Caption::Close).clicked() {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
         }
         if theme::title_button(ui, min_rect, Caption::Minimise).clicked() {
             ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
         }
-        if theme::title_button(ui, theme_rect, Caption::Theme).on_hover_text(text::theme_tip(theme::is_dark())).clicked() {
-            self.toggle_theme();
+        if theme::title_button(ui, settings_rect, Caption::Settings).on_hover_text(text::SETTINGS_TIP).clicked() {
+            self.open_settings();
         }
     }
 
     fn body_ui(&mut self, ui: &mut Ui) {
         let width = ui.available_width();
         self.header_ui(ui, width);
+        if self.prefs.show_cpu_telemetry {
+            self.cpu_telemetry_ui(ui, width);
+        }
 
         // Manual per-core controls remain; automatic ratio stepping has been removed.
         ui.add_space(4.0);
@@ -1261,6 +1603,52 @@ impl MainWindow {
         ui.add_space(2.0);
     }
 
+    fn cpu_telemetry_ui(&self, ui: &mut Ui, width: f32) {
+        ui.add_space(4.0);
+        let bar_h = theme::row_height(24.0);
+        let (rect, _) = ui.allocate_exact_size(vec2(width, bar_h), Sense::hover());
+        let r = theme::radius(6);
+        let painter = ui.painter();
+        painter.rect_filled(rect, r, theme::panel());
+        painter.rect_stroke(rect, r, Stroke::new(1.0, theme::border()), StrokeKind::Inside);
+
+        let x1 = (width / 3.0).floor();
+        let x2 = (width * 2.0 / 3.0).floor();
+        let temp_text = format!("CPU Temp: {}", text::format_cpu_temp(self.live_temp_c));
+        let power_text = format!("CPU Power: {}", text::format_cpu_power(self.live_power_w));
+        let vcore_text = format!("Vcore: {}", text::format_cpu_vcore(self.live_vcore_v));
+
+        let temp_galley = theme::key_value_galley(ui, &temp_text, theme::base(), theme::text(), theme::accent(), (x1 - 12.0).max(40.0));
+        let power_galley = theme::key_value_galley(
+            ui,
+            &power_text,
+            theme::base(),
+            theme::text(),
+            theme::accent(),
+            (x2 - x1 - 12.0).max(40.0),
+        );
+        let vcore_galley = theme::key_value_galley(
+            ui,
+            &vcore_text,
+            theme::base(),
+            theme::text(),
+            theme::accent(),
+            (width - x2 - 12.0).max(40.0),
+        );
+
+        painter.galley(pos2(rect.min.x + 8.0, rect.center().y - temp_galley.size().y / 2.0), temp_galley, theme::text());
+        painter.line_segment(
+            [pos2(rect.min.x + x1, rect.min.y + 4.0), pos2(rect.min.x + x1, rect.max.y - 4.0)],
+            Stroke::new(1.0, theme::border()),
+        );
+        painter.galley(pos2(rect.min.x + x1 + 8.0, rect.center().y - power_galley.size().y / 2.0), power_galley, theme::text());
+        painter.line_segment(
+            [pos2(rect.min.x + x2, rect.min.y + 4.0), pos2(rect.min.x + x2, rect.max.y - 4.0)],
+            Stroke::new(1.0, theme::border()),
+        );
+        painter.galley(pos2(rect.min.x + x2 + 8.0, rect.center().y - vcore_galley.size().y / 2.0), vcore_galley, theme::text());
+    }
+
     fn rows_ui(&mut self, ui: &mut Ui) {
         ui.add_space(2.0);
         let sections: Vec<(SettingGroup, Vec<String>)> = self.sections.iter().map(|s| (s.group, s.ids.clone())).collect();
@@ -1278,30 +1666,39 @@ impl MainWindow {
                 if group == SettingGroup::Power && self.pawnio_missing {
                     pawnio_note_ui(ui);
                 }
+                let mut row_idx = 0usize;
                 for id in &ids {
                     if synced && self.dimm_rows.contains(id) {
                         continue;
                     }
-                    self.row_ui(ui, id);
+                    self.row_ui(ui, id, row_idx % 2 == 1);
+                    row_idx += 1;
                 }
             });
             ui.add_space(6.0);
         }
     }
 
-    fn row_ui(&mut self, ui: &mut Ui, id: &str) {
+    fn row_ui(&mut self, ui: &mut Ui, id: &str, shaded: bool) {
         let Some(s) = self.setting(id).cloned() else { return };
         let unavailable_core = s.id == "core_v" && !s.available;
+        let disabled = s.is_disabled();
         let width = ui.available_width();
         let name = self.display_names.get(id).cloned().unwrap_or_else(|| text::display_name(&s));
-        let name_galley = ui.painter().layout(name, theme::base(), theme::text(), 175.0);
-        let height = (name_galley.size().y + 7.0).max(26.0);
+        let name_color = if disabled { theme::disabled_text() } else { theme::text() };
+        let name_galley = ui.painter().layout(name, theme::base(), name_color, 175.0);
+        let base_h = theme::row_height(26.0);
+        let height = (name_galley.size().y + 7.0).max(base_h);
         let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+        if shaded && theme::row_shading() {
+            ui.painter().rect_filled(rect, CornerRadius::ZERO, theme::shading());
+        }
         let x = rect.min.x;
 
         // name
         let name_rect = Rect::from_min_size(rect.min, vec2(180.0, height));
-        ui.painter().galley(pos2(x + 6.0, rect.min.y + 4.0), name_galley, theme::text());
+        let name_y = rect.center().y - name_galley.size().y / 2.0;
+        ui.painter().galley(pos2(x + 6.0, name_y), name_galley, name_color);
         let tip = self.row_tips.get(id).cloned();
         let name_resp = ui.interact(name_rect, Id::unique(("row-name", id)), Sense::hover());
         if let Some(t) = &tip {
@@ -1309,14 +1706,22 @@ impl MainWindow {
         }
 
         // box
-        let box_rect = Rect::from_min_size(pos2(x + 180.0, rect.min.y + 1.0), vec2(76.0, 24.0));
-        let enabled = s.available && !s.read_only();
-        let color = if enabled { theme::accent() } else { theme::muted() };
+        let box_h = (height - 2.0).clamp(20.0, 34.0);
+        let box_rect = Rect::from_min_size(pos2(x + 180.0, rect.center().y - box_h / 2.0), vec2(76.0, box_h));
+        let enabled = s.available && !s.read_only() && !disabled;
+        let color = if disabled {
+            theme::disabled_text()
+        } else if enabled {
+            theme::accent()
+        } else {
+            theme::muted()
+        };
+        let fill = if disabled { theme::disabled_fill() } else { theme::panel_alt() };
         let box_id = Id::unique(("row-box", id));
         self.box_ids.insert(box_id);
         let mut shown = self.drafts.get(id).cloned().unwrap_or_default();
         let before = shown.clone();
-        let response = theme::value_box(ui, box_rect, box_id, &mut shown, enabled, self.is_preview(), color);
+        let response = theme::value_box_filled(ui, box_rect, box_id, &mut shown, enabled, self.is_preview(), color, fill);
         let changed = shown != before;
         if changed {
             self.drafts.insert(id.to_string(), shown);
@@ -1338,13 +1743,13 @@ impl MainWindow {
         }
 
         // unit
-        theme::paint_text(ui, pos2(x + 180.0 + 84.0 + 4.0, rect.min.y + 5.0), Align2::LEFT_TOP, &s.unit, theme::base(), theme::text(), None);
+        theme::paint_text(ui, pos2(x + 180.0 + 84.0 + 4.0, rect.center().y), Align2::LEFT_CENTER, &s.unit, theme::base(), name_color, None);
 
         // range / live / result
-        let range_rect = Rect::from_min_max(pos2(x + 180.0 + 84.0 + 40.0 + 8.0, rect.min.y), pos2(rect.max.x - 8.0, rect.min.y + 24.0));
+        let range_rect = Rect::from_min_max(pos2(x + 180.0 + 84.0 + 40.0 + 8.0, rect.min.y), pos2(rect.max.x - 8.0, rect.max.y));
         if range_rect.width() > 4.0 {
             if let Some(label) = self.labels.get(id).cloned() {
-                theme::paint_truncated(ui, range_rect.translate(vec2(0.0, 2.0)), true, &label.text, theme::base(), label.tone.color());
+                theme::paint_truncated(ui, range_rect, true, &label.text, theme::base(), label.tone.color());
                 let resp = ui.interact(range_rect, Id::unique(("row-range", id)), Sense::hover());
                 if let Some(t) = label.tip.as_ref().or(tip.as_ref()) {
                     resp.on_hover_text(t.as_str());
@@ -1403,18 +1808,23 @@ impl MainWindow {
         if !self.synced() {
             return;
         }
-        for rail in RAILS {
-            self.shared_row_ui(ui, rail);
+        for (i, rail) in RAILS.iter().enumerate() {
+            self.shared_row_ui(ui, rail, i % 2 == 1);
         }
     }
 
-    fn shared_row_ui(&mut self, ui: &mut Ui, rail: &str) {
+    fn shared_row_ui(&mut self, ui: &mut Ui, rail: &str, shaded: bool) {
         let projection = self.shared_projection(rail);
         let width = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
+        let height = theme::row_height(26.0);
+        let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+        if shaded && theme::row_shading() {
+            ui.painter().rect_filled(rect, CornerRadius::ZERO, theme::shading());
+        }
         let x = rect.min.x;
-        theme::paint_text(ui, pos2(x + 6.0, rect.min.y + 4.0), Align2::LEFT_TOP, rail, theme::base(), theme::text(), None);
-        let box_rect = Rect::from_min_size(pos2(x + 180.0, rect.min.y + 1.0), vec2(76.0, 24.0));
+        theme::paint_text(ui, pos2(x + 6.0, rect.center().y), Align2::LEFT_CENTER, rail, theme::base(), theme::text(), None);
+        let box_h = (height - 2.0).clamp(20.0, 34.0);
+        let box_rect = Rect::from_min_size(pos2(x + 180.0, rect.center().y - box_h / 2.0), vec2(76.0, box_h));
         let box_id = Id::unique(("shared-box", rail));
         self.box_ids.insert(box_id);
         let mut shown = match self.typed_while_applying.get(rail) {
@@ -1468,18 +1878,20 @@ impl MainWindow {
         let total = Rect::from_min_size(pos2(x, y), vec2(150.0, 16.0));
         let hovered_any = ui.rect_contains_pointer(total);
         let mut link_rects = Vec::new();
-        for (part, url) in parts {
-            let color = match url {
-                Some(_) => {
-                    if hovered_any { theme::HOVER } else { theme::SELECTED }
+        if self.prefs.show_footer_links {
+            for (part, url) in parts {
+                let color = match url {
+                    Some(_) => {
+                        if hovered_any { theme::brand_hover() } else { theme::brand() }
+                    }
+                    None => theme::text(),
+                };
+                let r = theme::paint_text(ui, pos2(x, y), Align2::LEFT_TOP, part, font.clone(), color, None);
+                if let Some(u) = url {
+                    link_rects.push((r, u));
                 }
-                None => theme::text(),
-            };
-            let r = theme::paint_text(ui, pos2(x, y), Align2::LEFT_TOP, part, font.clone(), color, None);
-            if let Some(u) = url {
-                link_rects.push((r, u));
+                x = r.max.x;
             }
-            x = r.max.x;
         }
         for (r, url) in link_rects {
             let resp = ui.interact(r, Id::unique(("footer-link", url)), Sense::click());
@@ -1618,28 +2030,90 @@ impl eframe::App for MainWindow {
         }
         self.drain_events();
 
-        if self.visuals_dark != Some(theme::is_dark()) {
-            self.visuals_dark = Some(theme::is_dark());
-            theme::apply_visuals(&ctx);
+        // Follow OS dark/light mode when ThemeMode::System is active.
+        if self.prefs.theme == ThemeMode::System && self.last_system_check.elapsed() >= Duration::from_secs(2) {
+            self.last_system_check = Instant::now();
+            let sys_dark = win::system_dark();
+            if sys_dark != self.applied_dark {
+                self.apply_prefs(&ctx, false);
+            }
+        }
+
+        // Ctrl+, opens Settings, matching Roch GPU.
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Comma)) {
+            self.open_settings();
         }
 
         // Disposing the driver mid-apply could leave the base clock on an intermediate value with
         // nothing left to put it back. Defer the close until HardwareDone arrives.
-        if ctx.input(|i| i.viewport().close_requested()) && self.applying {
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        if closing && self.applying {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.close_when_done = true;
             self.set_status("Still applying - closing once it finishes.", false);
+        } else if closing {
+            self.flush_prefs_save();
         }
 
-        if let Some(at) = self.last_tick {
-            let elapsed = at.elapsed();
-            if elapsed >= SLOW_REFRESH {
+        let now_minimized = ctx.input(|i| i.viewport().minimized) == Some(true);
+        if now_minimized != self.minimized {
+            self.minimized = now_minimized;
+            if now_minimized {
+                win::trim_working_set();
+            } else if self.phase == Phase::Ready {
+                self.last_live_tick = Some(Instant::now());
                 self.last_tick = Some(Instant::now());
+                self.live_tick();
                 self.slow_tick();
-                ctx.request_repaint_after(SLOW_REFRESH);
-            } else {
-                ctx.request_repaint_after(SLOW_REFRESH - elapsed);
             }
+        }
+        if !self.startup_trimmed
+            && self.phase == Phase::Ready
+            && self.fit_pending == 0
+            && self.ready_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(3))
+        {
+            self.startup_trimmed = true;
+            win::trim_working_set();
+        }
+
+        let live_refresh = Duration::from_millis(self.prefs.refresh_ms as u64);
+        let mut next_wake: Option<Duration> = None;
+        if let Some(due) = self.save_due {
+            let now = Instant::now();
+            if now >= due {
+                self.flush_prefs_save();
+            } else {
+                next_wake = Some(due - now);
+            }
+        }
+        if !self.minimized {
+            if self.prefs.show_cpu_telemetry
+                && let Some(at) = self.last_live_tick
+            {
+                let elapsed = at.elapsed();
+                let rem = if elapsed >= live_refresh {
+                    self.last_live_tick = Some(Instant::now());
+                    self.live_tick();
+                    live_refresh
+                } else {
+                    live_refresh - elapsed
+                };
+                next_wake = Some(next_wake.map_or(rem, |w| w.min(rem)));
+            }
+            if let Some(at) = self.last_tick {
+                let elapsed = at.elapsed();
+                let rem = if elapsed >= SLOW_REFRESH {
+                    self.last_tick = Some(Instant::now());
+                    self.slow_tick();
+                    SLOW_REFRESH
+                } else {
+                    SLOW_REFRESH - elapsed
+                };
+                next_wake = Some(next_wake.map_or(rem, |w| w.min(rem)));
+            }
+        }
+        if let Some(wait) = next_wake {
+            ctx.request_repaint_after(wait);
         }
         if self.phase == Phase::Initializing {
             ctx.set_cursor_icon(CursorIcon::Wait);
@@ -1666,9 +2140,27 @@ impl eframe::App for MainWindow {
             }
         }
 
+        let on_top = self.prefs.always_on_top;
+        if self.settings_window.show(&ctx, &mut self.prefs, &self.icon, on_top) {
+            self.apply_prefs(&ctx, true);
+        }
         self.log_window.show(&ctx, &self.log, &self.icon);
         self.dialogs(&ctx);
         self.block_main_input(&ctx);
+        let children_mask = (u8::from(self.settings_window.open))
+            | (u8::from(self.log_window.open) << 1)
+            | (u8::from(self.per_core.is_some()) << 2)
+            | (u8::from(self.curve.is_some()) << 3);
+        if children_mask != self.last_children_mask {
+            self.last_children_mask = children_mask;
+            // New child HWNDs appear across the first 1-2 frames after opening.
+            self.window_style_settle = 3;
+        }
+        if self.window_style_dirty || self.window_style_settle > 0 {
+            win::apply_process_window_style(self.prefs.opacity, self.applied_dark);
+            self.window_style_dirty = false;
+            self.window_style_settle = self.window_style_settle.saturating_sub(1);
+        }
         if !dialog_open {
             self.resize_edges(&ctx);
         }
@@ -1683,9 +2175,10 @@ impl eframe::App for MainWindow {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // Let a base-clock measurement in flight finish before the model (and its driver) goes.
+        self.flush_prefs_save();
+        // Let background hardware polls in flight finish before the model (and its driver) goes.
         for _ in 0..40 {
-            if !self.bclk_busy.load(Ordering::SeqCst) {
+            if !self.bclk_busy.load(Ordering::SeqCst) && !self.live_busy.load(Ordering::SeqCst) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(25));

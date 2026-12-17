@@ -32,6 +32,7 @@ pub mod hypervisor_restrictions;
 pub mod intel_audit;
 pub mod intel_cpu;
 pub mod msi_core_voltage;
+pub mod msi_richtek_core_voltage;
 pub mod oc_mailbox;
 pub mod pmic_voltage_measurement;
 pub mod port_policy;

@@ -5,12 +5,13 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 
 use super::{HardwareModel, msi_board};
-use crate::hw::core_page_probe::CorePageVerificationResult;
+use crate::hw::core_page_probe::{CorePageSnapshot, CorePageVerificationResult};
 use crate::hw::core_voltage_pair_transaction;
 use crate::hw::ec_mailbox::EcMailbox;
 use crate::hw::msi_core_voltage::MsiCoreVoltage;
+use crate::hw::msi_richtek_core_voltage::{MsiRichtekCoreVoltage, RichtekState};
 use crate::hw::native::lock;
-use crate::hw::oc_mailbox::OcMailbox;
+use crate::hw::oc_mailbox::{OcMailbox, VfDomainSettings};
 use crate::hw::super_io::SuperIoKind;
 
 /// Builds the startup controller from an EC mailbox. Production always uses
@@ -24,14 +25,41 @@ impl HardwareModel {
     }
 
     pub fn core_voltage_target_read_status(&self) -> String {
-        match self.core_voltage() {
-            Some(cv) => cv.target_read_status(),
-            None => self.core_voltage_status(),
+        if let Some(cv) = self.core_voltage() {
+            return cv.target_read_status();
         }
+        if let Some(rt) = self.richtek_core_voltage() {
+            return rt.target_read_status();
+        }
+        self.core_voltage_status()
     }
 
     pub fn core_voltage_target_read_failed(&self) -> bool {
         self.core_voltage().is_some_and(|cv| cv.target_read_failed())
+            || self.richtek_core_voltage().is_some_and(|rt| rt.target_read_failed())
+    }
+
+    /// Probes for a Richtek RT3628AE core regulator (EC-I2C 0x42 / 0x40) only after the Renesas
+    /// 0xC6 startup check cleanly confirmed no regulator answers at 0xC6. Strictly read-only.
+    pub(super) fn try_initialize_richtek_core_voltage(&self, mailbox: &EcMailbox, renesas: &CorePageVerificationResult) {
+        if self.core_voltage().is_some() || self.richtek_core_voltage().is_some() {
+            return;
+        }
+        let absent_at_c6 = !renesas.succeeded
+            && renesas.original_page == Some(0)
+            && renesas.snapshot == Some(CorePageSnapshot::new(0, 0, 0));
+        if !absent_at_c6 {
+            return;
+        }
+        let vcore = self.super_io().and_then(|s| s.read_vcore());
+        let (rt, status) = MsiRichtekCoreVoltage::try_create(mailbox, vcore);
+        if let Some(rt) = rt {
+            let _ = self.richtek_core_voltage.set(Arc::new(rt));
+            *lock(&self.core_voltage_status) = "Core voltage ready (Richtek RT3628AE).".into();
+            self.emit(&format!("CPU core regulator (Richtek): {status} Editable target enabled."));
+        } else {
+            self.emit(&format!("CPU core regulator (Richtek): {status}"));
+        }
     }
 
     /// One bounded startup attempt. Reuses the existing identified EC/driver; no discovery,
@@ -134,6 +162,56 @@ pub(super) fn clear_msi_core_override(regulator: &MsiCoreVoltage, mailbox: &OcMa
         },
         |before| mailbox.write_domain(OcMailbox::DOMAIN_CORE, &before),
     )
+}
+
+/// Paired override write for MSI boards with a Richtek RT3628AE core regulator:
+/// writes the RT3628AE Fixed VID first (atomic LSB->MSB latch), then syncs Intel OC mailbox
+/// domain 0 to the same quantized target, rolling back the regulator if the mailbox rejects it.
+pub(super) fn write_msi_richtek_core_override(
+    regulator: &MsiRichtekCoreVoltage,
+    mailbox: &OcMailbox,
+    volts: f64,
+) -> Result<()> {
+    let rt_before = regulator.read_state()?;
+    let mb_before = mailbox.read_domain(OcMailbox::DOMAIN_CORE)?;
+    let after_rt = regulator.set_override(volts)?;
+    let programmed = after_rt.programmed_volts();
+    let mb_res = (|| -> Result<()> {
+        mailbox.set_override(OcMailbox::DOMAIN_CORE, programmed)?;
+        let after_mb = mailbox.read_domain(OcMailbox::DOMAIN_CORE)?;
+        if !after_mb.override_mode || (after_mb.target_volts - programmed).abs() > 0.0011 {
+            bail!("Intel mailbox did not retain {programmed:.3} V (read back {:.3} V)", after_mb.target_volts);
+        }
+        Ok(())
+    })();
+    if let Err(err) = mb_res {
+        let _ = mailbox.write_domain(OcMailbox::DOMAIN_CORE, &mb_before);
+        let _ = regulator.restore(rt_before);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Restores both the Richtek RT3628AE and Intel OC mailbox domain 0 to their startup baselines.
+pub(super) fn restore_msi_richtek_core_default(
+    regulator: &MsiRichtekCoreVoltage,
+    mailbox: &OcMailbox,
+    rt_baseline: RichtekState,
+    mb_baseline: Option<VfDomainSettings>,
+) -> Result<()> {
+    let rt_before = regulator.read_state()?;
+    let mb_before = mailbox.read_domain(OcMailbox::DOMAIN_CORE)?;
+    regulator.restore(rt_baseline)?;
+    let mb_res = match &mb_baseline {
+        Some(orig) => mailbox.write_domain(OcMailbox::DOMAIN_CORE, orig),
+        None => mailbox.set_override(OcMailbox::DOMAIN_CORE, 0.0),
+    };
+    if let Err(err) = mb_res {
+        let _ = mailbox.write_domain(OcMailbox::DOMAIN_CORE, &mb_before);
+        let _ = regulator.restore(rt_before);
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

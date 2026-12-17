@@ -14,6 +14,11 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // Delay-load OpenGL so CLI switches (--probe, --audit, --write-test) never load GPU drivers.
+        println!("cargo:rustc-link-arg=/DELAYLOAD:opengl32.dll");
+        println!("cargo:rustc-link-lib=delayimp");
+    }
 
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());

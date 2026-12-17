@@ -57,8 +57,14 @@ pub fn display_name(s: &Setting) -> String {
 }
 
 /// The right-hand column when there is no live reading or apply result to show.
-pub fn idle_text(s: &Setting) -> &'static str {
-    if s.read_only() { "read-only" } else { "" }
+pub fn idle_text(s: &Setting) -> &str {
+    if let Some(label) = s.disabled_label.as_deref() {
+        label
+    } else if s.read_only() {
+        "read-only"
+    } else {
+        ""
+    }
 }
 
 /// Hover text for a row: its allowed range first, then what the setting does.
@@ -75,6 +81,9 @@ pub fn row_tip(s: &Setting) -> Option<String> {
     }
 }
 
+pub const SETTINGS_TIP: &str = "Settings (Ctrl+,)";
+
+#[allow(dead_code)]
 pub fn theme_tip(dark: bool) -> &'static str {
     if dark { "Switch to light mode" } else { "Switch to dark mode" }
 }
@@ -86,9 +95,16 @@ pub fn pawnio_note() -> String {
     )
 }
 
-/// What the box shows for a row: the core target says "Not read" when its gate refused it.
+/// What the box shows for a row: the core target says "Not read" when its gate refused it,
+/// and disabled rows with no stored value say "Disabled" rather than "Auto".
 pub fn core_display_text(s: &Setting, core_read_failed: bool) -> String {
-    if s.id == "core_v" && (!s.available || core_read_failed) { "Not read".into() } else { s.current_text() }
+    if s.id == "core_v" && (!s.available || core_read_failed) {
+        "Not read".into()
+    } else if s.is_disabled() && s.current.is_none() {
+        "Disabled".into()
+    } else {
+        s.current_text()
+    }
 }
 
 pub fn is_untouched_core_placeholder(s: &Setting, text: &str, core_read_failed: bool) -> bool {
@@ -131,6 +147,30 @@ pub fn danger_prompt(s: &Setting, value: f64) -> String {
         s.format(value),
         s.unit
     )
+}
+
+/// Live CPU package temperature for the readout above the Per-Core Ratio Table.
+pub fn format_cpu_temp(temp_c: Option<i32>) -> String {
+    match temp_c {
+        Some(t) => format!("{t} \u{00B0}C"),
+        None => "--".into(),
+    }
+}
+
+/// Live CPU package power draw for the readout above the Per-Core Ratio Table.
+pub fn format_cpu_power(watts: Option<f64>) -> String {
+    match watts {
+        Some(w) if w.is_finite() && w >= 0.0 => format!("{w:.1} W"),
+        _ => "--".into(),
+    }
+}
+
+/// Live CPU core voltage for the readout above the Per-Core Ratio Table.
+pub fn format_cpu_vcore(volts: Option<f64>) -> String {
+    match volts {
+        Some(v) if v.is_finite() && v > 0.0 => format!("{v:.3} V"),
+        _ => "--".into(),
+    }
 }
 
 /// The Intel live line under the header.
@@ -294,6 +334,13 @@ mod tests {
         assert_eq!(row_tip(&unitless).unwrap(), "Range: 8.0 to 120.0");
         assert_eq!(idle_text(&ro), "read-only");
         assert_eq!(idle_text(&unitless), "");
+        let mut disabled = Setting::new("ecore_ratio", "E-Core Ratio", SettingGroup::Clocks);
+        disabled.decimals = 2;
+        disabled.disabled_label = Some("E-cores disabled".into());
+        assert_eq!(idle_text(&disabled), "E-cores disabled");
+        assert_eq!(core_display_text(&disabled, false), "Disabled");
+        disabled.current = Some(45.0);
+        assert_eq!(core_display_text(&disabled, false), "45.00");
     }
 
     #[test]
@@ -344,6 +391,20 @@ mod tests {
             danger_prompt(&s, 1.5),
             "CPU Core Voltage = 1.500 V is above the usual safe range for daily use and can damage hardware.\n\nApply it anyway?"
         );
+    }
+
+    #[test]
+    fn cpu_telemetry_formatting() {
+        assert_eq!(format_cpu_temp(Some(42)), "42 \u{00B0}C");
+        assert_eq!(format_cpu_temp(None), "--");
+        assert_eq!(format_cpu_power(Some(34.14)), "34.1 W");
+        assert_eq!(format_cpu_power(None), "--");
+        assert_eq!(format_cpu_power(Some(f64::NAN)), "--");
+        assert_eq!(format_cpu_power(Some(-1.0)), "--");
+        assert_eq!(format_cpu_vcore(Some(1.3104)), "1.310 V");
+        assert_eq!(format_cpu_vcore(None), "--");
+        assert_eq!(format_cpu_vcore(Some(f64::NAN)), "--");
+        assert_eq!(format_cpu_vcore(Some(0.0)), "--");
     }
 
     #[test]

@@ -43,6 +43,9 @@ pub struct Setting {
     pub limit_note: Option<String>,
     pub available: bool,
     pub require_read_back: bool,
+    /// When set, the row stays visible but is rendered grayed out and non-interactive with this
+    /// right-hand status label (e.g. `"E-cores disabled"`).
+    pub disabled_label: Option<String>,
 
     pub default_value: Option<f64>,
     pub current: Option<f64>,
@@ -69,6 +72,7 @@ impl Setting {
             limit_note: None,
             available: true,
             require_read_back: false,
+            disabled_label: None,
             default_value: None,
             current: None,
             last_error: None,
@@ -78,6 +82,10 @@ impl Setting {
 
     pub fn read_only(&self) -> bool {
         self.write.is_none()
+    }
+
+    pub fn is_disabled(&self) -> bool {
+        self.disabled_label.is_some()
     }
 
     /// Whether 0 is a setting of its own here (a voltage offset, a Curve Optimizer count) rather

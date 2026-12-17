@@ -302,6 +302,21 @@ impl IntelCpu {
     pub fn e_core_count(&self) -> i32 {
         self.e_core_count
     }
+    /// True when at least one E-core is active in the current OS topology.
+    pub fn e_cores_enabled(&self) -> bool {
+        self.e_core_count > 0
+    }
+    /// True when this CPU has E-cores (either active now or disabled in the BIOS).
+    pub fn has_e_core_support(&self) -> bool {
+        self.e_core_count > 0
+            || self.is_hybrid
+            || matches!(self.model, 0xB7 | 0xC6)
+            || self.read_e_core_all_core_ratio().is_ok_and(|r| r > 0)
+    }
+    /// True when an E-core-capable CPU booted with all E-cores disabled in the BIOS.
+    pub fn e_cores_disabled(&self) -> bool {
+        !self.e_cores_enabled() && self.has_e_core_support()
+    }
     pub fn first_p_thread(&self) -> i32 {
         self.first_p_thread
     }
@@ -952,9 +967,11 @@ pub(crate) mod fakes {
     pub struct FakeState {
         pub ignore_voltage: bool,
         pub ignore_ratio: bool,
+        pub ignore_bclk: bool,
         pub fail_mailbox_response: bool,
         pub registers: HashMap<u32, u64>,
         pub domains: HashMap<i32, u32>,
+        pub bclk_khz: u32,
         /// `(reg, value, cpu)` for every WRMSR.
         pub writes: Vec<(u32, u64, i32)>,
         response: u64,
@@ -972,9 +989,11 @@ pub(crate) mod fakes {
                 state: Mutex::new(FakeState {
                     ignore_voltage: false,
                     ignore_ratio: false,
+                    ignore_bclk: false,
                     fail_mailbox_response: false,
                     registers: HashMap::from([(0x650, 0x2B2B_2B2B_2B2B_2B2B)]),
                     domains: HashMap::new(),
+                    bclk_khz: 100_000,
                     writes: Vec::new(),
                     response: 0,
                     response_reads: 0,
@@ -1014,8 +1033,14 @@ pub(crate) mod fakes {
                 let domain = ((value >> 40) & 255) as i32;
                 if command == 0x11 && !s.ignore_voltage {
                     s.domains.insert(domain, value as u32);
+                } else if command == 0x23 && !s.ignore_bclk {
+                    s.bclk_khz = (value as u32) & 0x1F_FFFF;
                 }
-                s.response = if command == 0x10 { s.domains.get(&domain).copied().unwrap_or(0) as u64 } else { 0 };
+                s.response = match command {
+                    0x10 => s.domains.get(&domain).copied().unwrap_or(0) as u64,
+                    0x22 => s.bclk_khz as u64,
+                    _ => 0,
+                };
                 s.mailbox_written = true;
                 s.response_reads = 0;
             } else if !(s.ignore_ratio && index == 0x1AD) {
@@ -1222,5 +1247,63 @@ mod tests {
         d.state().domains.insert(OcMailbox::DOMAIN_RING, original);
         cpu(&d).write_ring_ratio(49, None).unwrap();
         assert!(d.state().domains[&OcMailbox::DOMAIN_RING] == (original | 49), "Populated mailbox was skipped");
+    }
+
+    #[test]
+    fn detects_enabled_disabled_and_absent_e_cores() {
+        let d = FakeDriver::new();
+        // Hybrid desktop with active E-cores
+        let mut active = IntelCpu::with_driver_only_for_test(d.clone());
+        active.is_hybrid = true;
+        active.model = 0xB7;
+        active.p_core_count = 8;
+        active.e_core_count = 16;
+        assert!(active.e_cores_enabled());
+        assert!(active.has_e_core_support());
+        assert!(!active.e_cores_disabled());
+
+        // Hybrid desktop with E-cores disabled in BIOS (CPUID hybrid flag set)
+        let mut disabled_hybrid = IntelCpu::with_driver_only_for_test(d.clone());
+        disabled_hybrid.is_hybrid = true;
+        disabled_hybrid.model = 0xB7;
+        disabled_hybrid.p_core_count = 8;
+        disabled_hybrid.e_core_count = 0;
+        assert!(!disabled_hybrid.e_cores_enabled());
+        assert!(disabled_hybrid.has_e_core_support());
+        assert!(disabled_hybrid.e_cores_disabled());
+
+        // Hybrid desktop where BIOS cleared CPUID hybrid flag and zeroed MSR 0x650 (model 0xB7 / 0xC6)
+        let d_zero = FakeDriver::new();
+        d_zero.state().registers.insert(IntelCpu::MSR_ATOM_TURBO_RATIO_LIMIT, 0);
+        let mut disabled_model = IntelCpu::with_driver_only_for_test(d_zero.clone());
+        disabled_model.is_hybrid = false;
+        disabled_model.model = 0xC6;
+        disabled_model.p_core_count = 8;
+        disabled_model.e_core_count = 0;
+        assert!(!disabled_model.e_cores_enabled());
+        assert!(disabled_model.has_e_core_support());
+        assert!(disabled_model.e_cores_disabled());
+
+        // Hybrid desktop where BIOS cleared hybrid flag on 0x97 but MSR 0x650 still reads a table
+        let d_msr = FakeDriver::new();
+        d_msr.state().registers.insert(IntelCpu::MSR_ATOM_TURBO_RATIO_LIMIT, 0x28);
+        let mut disabled_msr = IntelCpu::with_driver_only_for_test(d_msr);
+        disabled_msr.is_hybrid = false;
+        disabled_msr.model = 0x97;
+        disabled_msr.p_core_count = 8;
+        disabled_msr.e_core_count = 0;
+        assert!(!disabled_msr.e_cores_enabled());
+        assert!(disabled_msr.has_e_core_support());
+        assert!(disabled_msr.e_cores_disabled());
+
+        // Non-hybrid CPU with no E-cores at all (e.g. i5-12400F, MSR 0x650 == 0)
+        let mut non_hybrid = IntelCpu::with_driver_only_for_test(d_zero);
+        non_hybrid.is_hybrid = false;
+        non_hybrid.model = 0x97;
+        non_hybrid.p_core_count = 6;
+        non_hybrid.e_core_count = 0;
+        assert!(!non_hybrid.e_cores_enabled());
+        assert!(!non_hybrid.has_e_core_support());
+        assert!(!non_hybrid.e_cores_disabled());
     }
 }

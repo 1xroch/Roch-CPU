@@ -284,48 +284,64 @@ impl BclkMeter {
                 }
 
                 let mut x: f64 = 1.0001;
-                for _ in 0..500_000 {
-                    x = x * 1.0000001 + 1e-9; // reach turbo
-                }
-                x = black_box(x);
-
-                let Some(c0) = self.drv.read_msr(IA32_FIXED_CTR1, -1) else { return Ok(None) };
-                let p0 = self.read_pm_timer()?;
-                let mut ratios: Vec<i32> = Vec::new();
-                let mut p1;
-                // The same bound as measure_tsc_hz: a timer that never advances (a FADT naming
-                // the wrong port, a port that reads back one constant) otherwise held this core
-                // busy at the highest priority for good, in the Linux helper as in the window.
-                let guard = Instant::now();
-                loop {
+                // Hold the core busy long enough for a parked idle core to leave C-states and
+                // settle onto a steady turbo ratio (500k iterations was <0.3 ms on Raptor Lake).
+                let warm = Instant::now();
+                while warm.elapsed().as_millis() < 20 {
                     for _ in 0..50_000 {
                         x = x * 1.0000001 + 1e-9;
                     }
                     x = black_box(x);
-                    if let Some(ps) = self.drv.read_msr(MSR_IA32_PERF_STATUS, -1) {
-                        ratios.push(((ps >> 8) & 0xFF) as i32);
+                }
+
+                // Retry once if the core changes P-state ratio mid-window so a single turbo bin
+                // transition does not skew the cycle/ratio quotient.
+                let mut last_bclk = None;
+                for attempt in 0..2 {
+                    let Some(c0) = self.drv.read_msr(IA32_FIXED_CTR1, -1) else { return Ok(None) };
+                    let p0 = self.read_pm_timer()?;
+                    let mut ratios: Vec<i32> = Vec::new();
+                    let mut p1;
+                    // The same bound as measure_tsc_hz: a timer that never advances (a FADT naming
+                    // the wrong port, a port that reads back one constant) otherwise held this core
+                    // busy at the highest priority for good, in the Linux helper as in the window.
+                    let guard = Instant::now();
+                    loop {
+                        for _ in 0..50_000 {
+                            x = x * 1.0000001 + 1e-9;
+                        }
+                        x = black_box(x);
+                        if let Some(ps) = self.drv.read_msr(MSR_IA32_PERF_STATUS, -1) {
+                            ratios.push(((ps >> 8) & 0xFF) as i32);
+                        }
+                        p1 = self.read_pm_timer()?;
+                        if (p1.wrapping_sub(p0) & mask) >= target_ticks {
+                            break;
+                        }
+                        if guard.elapsed().as_millis() as i64 > sample_ms as i64 * 5 + 200 {
+                            bail!("ACPI PM timer did not advance.");
+                        }
                     }
-                    p1 = self.read_pm_timer()?;
-                    if (p1.wrapping_sub(p0) & mask) >= target_ticks {
+                    let Some(c1) = self.drv.read_msr(IA32_FIXED_CTR1, -1) else { return Ok(None) };
+                    black_box(x);
+
+                    let seconds = (p1.wrapping_sub(p0) & mask) as f64 / PM_TIMER_HZ;
+                    let cycles = c1.wrapping_sub(c0) as f64;
+                    if cycles <= 0.0 || seconds <= 0.0 || ratios.is_empty() {
+                        return Ok(None);
+                    }
+                    let ratio = average(&ratios);
+                    if ratio < 4.0 {
+                        return Ok(None);
+                    }
+                    let bclk = cycles / seconds / ratio / 1_000_000.0;
+                    let stable = ratios.iter().all(|&r| r == ratios[0]);
+                    last_bclk = Some(bclk);
+                    if stable || attempt == 1 {
                         break;
                     }
-                    if guard.elapsed().as_millis() as i64 > sample_ms as i64 * 5 + 200 {
-                        bail!("ACPI PM timer did not advance.");
-                    }
                 }
-                let Some(c1) = self.drv.read_msr(IA32_FIXED_CTR1, -1) else { return Ok(None) };
-                black_box(x);
-
-                let seconds = (p1.wrapping_sub(p0) & mask) as f64 / PM_TIMER_HZ;
-                let cycles = c1.wrapping_sub(c0) as f64;
-                if cycles <= 0.0 || seconds <= 0.0 || ratios.is_empty() {
-                    return Ok(None);
-                }
-                let ratio = average(&ratios);
-                if ratio < 4.0 {
-                    return Ok(None);
-                }
-                Ok(Some(cycles / seconds / ratio / 1_000_000.0))
+                Ok(last_bclk)
             })();
             // finally: leave the counters as we found them, then the thread priority
             self.drv.write_msr(IA32_PERF_GLOBAL_CTRL, global_old, -1);

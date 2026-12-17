@@ -43,6 +43,7 @@ static TRANSACTION: Mutex<()> = Mutex::new(());
 /// Intel overclocking mailbox (MSR 0x150). Used for per-domain voltage offsets
 /// and static overrides. Works through the CPU FIVR/SVID path, so it does
 /// not depend on the motherboard VRM controller.
+#[derive(Clone)]
 pub struct OcMailbox {
     drv: Arc<dyn KernelDriver>,
     cpu: i32,
@@ -62,6 +63,11 @@ impl OcMailbox {
     /// Z790 MPOWER it read x54 and held the cores there with both of those at x55.
     pub const CMD_READ_CORE_RATIO_CEILING: u8 = 0x1C;
     pub const CMD_WRITE_CORE_RATIO_CEILING: u8 = 0x1D;
+    /// Alder Lake / Raptor Lake (LGA1700) integrated CPU BCLK PLL target in kHz (bits 20:0).
+    /// Same interface used by MSI Dragon Power's `ADLClock` on boards without an external EC clock
+    /// generator (e.g. PRO Z790-P WIFI DDR4).
+    pub const CMD_GET_BCLK: u8 = 0x22;
+    pub const CMD_SET_BCLK: u8 = 0x23;
 
     // Domain indices. Read off the hardware rather than taken from the usual documentation, by
     // comparing every domain against the values the vendor tool displays on a Raptor Lake-S /
@@ -350,6 +356,50 @@ impl OcMailbox {
             _ => None,
         }
     }
+
+    /// Reads the programmed CPU BCLK target in kHz (mailbox 0x22, bits 20:0).
+    pub fn read_bclk_khz(&self) -> Result<u32> {
+        let (st, d) = self.execute(Self::CMD_GET_BCLK, 0, 0, 0)?;
+        if st != 0 {
+            bail!("OC mailbox BCLK read (0x22) failed: {}.", Self::describe_status(st));
+        }
+        Ok(d & 0x1F_FFFF)
+    }
+
+    /// Programs a CPU BCLK target in kHz (mailbox 0x23). Issues a 0x22 read first inside the same
+    /// transaction lock, matching MSI Dragon Power's `ADLClock::SetClock`, and retries briefly if
+    /// pcode answers BUSY (0x08).
+    pub fn write_bclk_khz(&self, khz: u32) -> Result<()> {
+        let _g = lock(&TRANSACTION);
+        let word = khz & 0x1F_FFFF;
+        let mut st_get = Self::STATUS_BUSY;
+        for attempt in 0..5 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            st_get = self.execute_locked(Self::CMD_GET_BCLK, 0, 0, 0)?.0;
+            if st_get != Self::STATUS_BUSY {
+                break;
+            }
+        }
+        if st_get != 0 {
+            bail!("OC mailbox BCLK read (0x22) failed: {}.", Self::describe_status(st_get));
+        }
+        let mut st = Self::STATUS_BUSY;
+        for attempt in 0..5 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            st = self.execute_locked(Self::CMD_SET_BCLK, 0, 0, word)?.0;
+            if st != Self::STATUS_BUSY {
+                break;
+            }
+        }
+        if st != 0 {
+            bail!("OC mailbox BCLK write ({khz} kHz) rejected: {}.", Self::describe_status(st));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -436,5 +486,23 @@ mod tests {
         let s = VfDomainSettings { max_ratio: 50, target_volts: 1.3, override_mode: true, offset_volts: -0.05 };
         assert_eq!(s.to_string(), "ratio=50 mode=override target=1.300V offset=-50mV");
         assert_eq!(VfDomainSettings::default().to_string(), "ratio=0 mode=adaptive target=0.000V offset=+0mV");
+    }
+
+    #[test]
+    fn bclk_khz_round_trips_through_mailbox_commands_22_and_23() {
+        let d = FakeDriver::new();
+        let mb = OcMailbox::new(d.clone(), 0);
+        assert_eq!(mb.read_bclk_khz().unwrap(), 100_000);
+        mb.write_bclk_khz(101_500).unwrap();
+        assert_eq!(mb.read_bclk_khz().unwrap(), 101_500);
+        // Verify CMD_GET_BCLK (0x22) preceded CMD_SET_BCLK (0x23) matching ADLClock::SetClock.
+        let cmds: Vec<u8> = d
+            .state()
+            .writes
+            .iter()
+            .filter(|w| w.0 == OcMailbox::MSR_OC_MAILBOX)
+            .map(|w| ((w.1 >> 32) & 0xFF) as u8)
+            .collect();
+        assert!(cmds.windows(2).any(|w| w == [OcMailbox::CMD_GET_BCLK, OcMailbox::CMD_SET_BCLK]));
     }
 }

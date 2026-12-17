@@ -509,31 +509,13 @@ fn crlf(s: &str) -> String {
 fn bclk_tools(args: &[String]) -> i32 {
     let a0 = args[0].as_str();
     let hw = model_logging_to_stderr();
-    let Some(sio) = hw.super_io().filter(|s| EcClockGen::is_supported(Some(s))) else {
-        out!("no EC mailbox on this Super I/O");
-        return 1;
-    };
-    let (Some(cpu), Some(meter)) = (hw.cpu(), hw.bclk().filter(|b| b.is_available())) else {
-        out!("no BCLK meter");
-        return 1;
-    };
-
-    let thread = cpu.first_p_thread();
-    let ctl = BclkController::new(
-        EcClockGen::new(EcMailbox::new(sio.clone())),
-        Box::new(move || meter.measure_bclk_from_cycles(thread, 150).ok().flatten()),
-    );
-    if !ctl.capture_baseline().unwrap_or_else(|e| {
-        out!("{e}");
-        false
-    }) {
-        out!("{}", ctl.status());
-        return 1;
-    }
-    out!("{}", ctl.status());
     let print = |m: &str| out!("{m}");
 
     if eq(a0, "--clkgen-dump") {
+        let Some(sio) = hw.super_io().filter(|s| EcClockGen::is_supported(Some(s))) else {
+            out!("no EC mailbox on this Super I/O");
+            return 1;
+        };
         // Read-only sweep of the clock generator, to find what else on it moves with the
         // base clock. Word reads overlap by a byte, so the low byte of each is the map.
         let gen_d = EcMailbox::new(sio);
@@ -559,6 +541,35 @@ fn bclk_tools(args: &[String]) -> i32 {
         }
         return 0;
     }
+
+    // Prefer the controller already detected during HardwareModel::initialize() (either an
+    // external EC clock generator or the Intel OC mailbox on LGA1700).
+    let ctl = if let Some(existing) = hw.bclk_control() {
+        existing
+    } else {
+        let Some(sio) = hw.super_io().filter(|s| EcClockGen::is_supported(Some(s))) else {
+            out!("no BCLK controller available on this board");
+            return 1;
+        };
+        let (Some(cpu), Some(meter)) = (hw.cpu(), hw.bclk().filter(|b| b.is_available())) else {
+            out!("no BCLK meter");
+            return 1;
+        };
+        let thread = cpu.first_p_thread();
+        let fresh = Arc::new(BclkController::new(
+            EcClockGen::new(EcMailbox::new(sio)),
+            Box::new(move || meter.measure_bclk_from_cycles(thread, 150).ok().flatten()),
+        ));
+        if !fresh.capture_baseline().unwrap_or_else(|e| {
+            out!("{e}");
+            false
+        }) {
+            out!("{}", fresh.status());
+            return 1;
+        }
+        fresh
+    };
+    out!("{}", ctl.status());
 
     if eq(a0, "--bclk-probe") {
         // Dividers spread across the range, including two that cross an integer boundary,
@@ -1851,7 +1862,13 @@ fn probe_body(hw: &HardwareModel, w: &dyn Fn(&str)) -> anyhow::Result<()> {
             if s.available { s.range_text() } else { "N/A".into() },
             if s.available { s.current_text() } else { "N/A".into() },
             s.unit,
-            if s.read_only() { "[read-only]" } else { "" }
+            if let Some(label) = &s.disabled_label {
+                format!("[{label}]")
+            } else if s.read_only() {
+                "[read-only]".to_string()
+            } else {
+                String::new()
+            }
         ));
     }
     Ok(())

@@ -104,6 +104,10 @@ pub trait UiModel: Send + Sync {
 
     // ---- live
     fn read_live(&self) -> LiveReadings;
+    /// Lightweight CPU package temperature (C), package power (W), and Vcore (V).
+    fn read_cpu_telemetry(&self) -> (Option<i32>, Option<f64>, Option<f64>) {
+        (None, None, None)
+    }
     /// Blocking base-clock measurement; call from a worker thread.
     fn measure_bclk(&self) -> Option<f64>;
     fn last_bclk(&self) -> Option<f64>;

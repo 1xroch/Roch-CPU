@@ -75,6 +75,10 @@ impl UiModel for HardwareModel {
         }
     }
 
+    fn read_cpu_telemetry(&self) -> (Option<i32>, Option<f64>, Option<f64>) {
+        HardwareModel::read_cpu_telemetry(self)
+    }
+
     fn measure_bclk(&self) -> Option<f64> {
         HardwareModel::measure_bclk(self)
     }

@@ -15,10 +15,18 @@ pub struct LogBuffer {
     version: AtomicU64,
 }
 
+const MAX_LOG_BYTES: usize = 128 * 1024;
+
 impl LogBuffer {
     pub fn append(&self, message: &str) {
         let line = format_line(&text::clock(), message);
-        self.text.lock().unwrap_or_else(|e| e.into_inner()).push_str(&line);
+        let mut buf = self.text.lock().unwrap_or_else(|e| e.into_inner());
+        buf.push_str(&line);
+        if buf.len() > MAX_LOG_BYTES {
+            let excess = buf.len() - MAX_LOG_BYTES;
+            let cut = buf[excess..].find('\n').map_or(excess, |i| excess + i + 1);
+            buf.drain(..cut);
+        }
         self.version.fetch_add(1, Ordering::Release);
     }
 
