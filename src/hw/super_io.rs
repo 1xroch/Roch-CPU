@@ -130,6 +130,10 @@ pub struct SuperIo {
     kind: SuperIoKind,
     name: String,
     named_rails: Vec<(&'static str, i32)>,
+    /// Inputs behind a divider this board fits, as a multiplier on the chip's own step.
+    dividers: Vec<(i32, f64)>,
+    /// The input carrying the core voltage; `None` where the board measures none.
+    vcore: Option<i32>,
 }
 
 impl SuperIo {
@@ -171,12 +175,9 @@ impl SuperIo {
         Ok(SuperIo::new(driver.clone(), configuration_port, monitor_base, SuperIoKind::NuvotonEc, chip_name.to_string()))
     }
 
-    /// Channel index carrying Vcore for this family.
-    pub fn vcore_index(&self) -> i32 {
-        match self.kind {
-            SuperIoKind::NuvotonEc => 2,
-            _ => 0,
-        }
+    /// The input carrying Vcore: the family's usual one, or `None` on a board known to have none.
+    pub fn vcore_index(&self) -> Option<i32> {
+        self.vcore
     }
 
     /// Rails whose board wiring is known. Only populated for the MSI EC parts, where the mapping
@@ -184,6 +185,13 @@ impl SuperIo {
     /// naming a rail would be a guess, so only Vcore is used.
     pub fn named_rails(&self) -> &[(&'static str, i32)] {
         &self.named_rails
+    }
+
+    /// For LGA2066, which makes its core voltage inside the CPU: no board input carries it, so the
+    /// one that is Vcore elsewhere must not be taken for it.
+    pub fn without_vcore(mut self) -> SuperIo {
+        self.vcore = None;
+        self
     }
 
     /// Names the rails of a board whose ITE wiring has been confirmed against its BIOS readings,
@@ -195,7 +203,17 @@ impl SuperIo {
     ///   SMU's own SVI3 telemetry on the same boot (VIN0 Vcore, VIN4 VDDCR_SOC, VIN5 VDD_MISC,
     ///   VIN6 the memory controller's VDDIO). Without it the Log said "Board rails: none readable"
     ///   on the board it was read on.
+    ///
+    /// * MSI X299 PRO (NCT6797D at 0x4E): Roch Viewer's map, matched count for count against CPU-Z
+    ///   3.01 on the same boot. LGA2066 makes the core voltage inside the CPU, so no input
+    ///   carries it: input 0, Vcore on other boards, is the CPU's 1.8 V supply here.
     pub fn with_board_rails(mut self, board_product: &str) -> SuperIo {
+        if self.kind == SuperIoKind::NuvotonBank && self.name == "Nuvoton NCT6797D" && board_product.contains("(MS-7B94)") {
+            self.vcore = None;
+            self.dividers = vec![(0, 2.0), (12, 2.0)];
+            self.named_rails = vec![("CPU VCCIN", 0), (Self::DRAM_RAIL_NAME, 12), (Self::UNCORE_RAIL_NAME, 13)];
+            return self;
+        }
         if self.kind != SuperIoKind::Ite || self.sio_port != 0x2E || self.name != "ITE IT8696" {
             return self;
         }
@@ -228,6 +246,12 @@ impl SuperIo {
     }
 
     pub const DRAM_RAIL_NAME: &'static str = "DRAM Voltage";
+    pub const UNCORE_RAIL_NAME: &'static str = "CPU Uncore";
+
+    /// The input that measures the LGA2066 uncore supply, where it is known.
+    pub fn uncore_channel(&self) -> Option<i32> {
+        self.named_rails.iter().find(|r| r.0 == Self::UNCORE_RAIL_NAME).map(|r| r.1)
+    }
 
     /// The input that measures VCCSA, where it is known: named in a confirmed board map, or MSI's
     /// EC Nuvoton layout (input 5, which matches the MCHBAR's VCCSA on the PRO Z790-P).
@@ -254,7 +278,20 @@ impl SuperIo {
         // page/index/data sequence on the same three ports.
         let mutex_name = if kind == SuperIoKind::NuvotonEc { r"Global\Access_EC" } else { r"Global\Access_ISABUS.HTP.Method" };
         let isa_mutex = NamedMutex::create(Some(mutex_name)).ok();
-        SuperIo { drv, sio_port, base: base_addr, lock: Mutex::new(()), isa_mutex, kind, name, named_rails }
+        let vcore = Some(if kind == SuperIoKind::NuvotonEc { Self::RAIL_VCORE } else { 0 });
+        SuperIo {
+            drv,
+            sio_port,
+            base: base_addr,
+            lock: Mutex::new(()),
+            isa_mutex,
+            kind,
+            name,
+            named_rails,
+            dividers: Vec::new(),
+            vcore,
+        }
+
     }
 
     /// Test seam for the C# tests' reflection: replaces the bus mutex handle before any use.
@@ -523,7 +560,8 @@ impl SuperIo {
         if index < 0 || index >= self.channel_count() {
             return None;
         }
-        self.with_lock(
+        let divider = self.dividers.iter().find(|d| d.0 == index).map_or(1.0, |d| d.1);
+        let volts = self.with_lock(
             || {
                 Ok(match self.kind {
                     // 16-bit reading at reg / reg+1, 1 mV per LSB before the input divider.
@@ -541,11 +579,12 @@ impl SuperIo {
                 })
             },
             None,
-        )
+        );
+        volts.map(|v| v * divider)
     }
 
     pub fn read_vcore(&self) -> Option<f64> {
-        self.read_voltage(self.vcore_index())
+        self.read_voltage(self.vcore_index()?)
     }
 
     /// Single raw EC-space read, for protocol diagnostics. Rate-limit the caller, not this.
@@ -715,6 +754,15 @@ mod tests {
                 .named_rails()
                 .is_empty()
         );
+        let bank = || SuperIo::new(drv.clone(), 0x4E, 0x0A20, SuperIoKind::NuvotonBank, "Nuvoton NCT6797D".into());
+        let x299 = bank().with_board_rails("X299 PRO (MS-7B94)");
+        assert_eq!(x299.named_rails(), [("CPU VCCIN", 0), ("DRAM Voltage", 12), ("CPU Uncore", 13)]);
+        assert_eq!((x299.vcore_index(), x299.uncore_channel()), (None, Some(13)));
+        assert_eq!(x299.read_vcore(), None, "the CPU's input supply is not its core voltage");
+        let other = bank().with_board_rails("B450 TOMAHAWK (MS-7C02)");
+        assert_eq!((other.vcore_index(), other.uncore_channel()), (Some(0), None));
+        assert!(other.named_rails().is_empty());
+        assert_eq!(bank().with_board_rails("X299-A").without_vcore().vcore_index(), None);
         let other_chip = SuperIo::new(
             drv.clone(),
             0x2E,

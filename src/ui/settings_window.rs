@@ -415,6 +415,9 @@ impl SettingsWindow {
         section(ui, "On screen");
         ui.checkbox(&mut prefs.always_on_top, "Keep the windows above other programs");
         if cfg!(windows) {
+            if ui.checkbox(&mut prefs.remember_position, "Open the window where it was closed").changed() {
+                prefs.window_position = None;
+            }
             ui.horizontal(|ui| {
                 ui.label("Opacity");
                 let mut percent = (prefs.opacity * 100.0).round();

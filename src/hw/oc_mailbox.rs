@@ -298,6 +298,15 @@ impl OcMailbox {
         self.write_domain_locked(domain, &s)
     }
 
+    /// A fixed voltage that is exactly `volts`: the domain's adaptive offset is cleared with it,
+    /// where [`OcMailbox::set_override`] keeps it. For LGA2066, whose uncore arrives from the BIOS
+    /// with +100 mV of offset. Undo with the word the domain started with.
+    pub fn set_fixed(&self, domain: i32, volts: f64) -> Result<()> {
+        let _g = lock(&TRANSACTION);
+        let max_ratio = self.read_domain_locked(domain)?.max_ratio;
+        self.write_domain_locked(domain, &VfDomainSettings { max_ratio, target_volts: volts, override_mode: true, offset_volts: 0.0 })
+    }
+
     /// Current core ratio ceiling (mailbox 0x1C, low byte); `None` where the command is unsupported.
     pub fn read_core_ratio_ceiling(&self) -> Option<i32> {
         match self.execute(Self::CMD_READ_CORE_RATIO_CEILING, 0, 0, 0) {

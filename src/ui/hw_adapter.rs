@@ -69,6 +69,7 @@ impl UiModel for HardwareModel {
             e_core_ratio: l.e_core_ratio,
             core_vid: l.core_vid,
             ring_ratio: l.ring_ratio,
+            mesh: l.mesh,
             bclk_mhz: l.bclk_mhz,
             package_watts: l.package_watts,
             vcore_vrm: l.vcore_vrm,
@@ -112,6 +113,7 @@ impl UiModel for HardwareModel {
             hypervisor_present: c.hypervisor_present(),
             is_known_desktop: c.is_known_desktop(),
             e_core_count: c.e_core_count() as i32,
+            is_hedt: c.is_hedt(),
         })
     }
 

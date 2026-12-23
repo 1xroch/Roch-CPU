@@ -21,6 +21,8 @@ pub struct LiveReadings {
     pub e_core_ratio: Option<i32>,
     pub core_vid: Option<f64>,
     pub ring_ratio: Option<i32>,
+    /// `ring_ratio` is a mesh's (Core X: no E-cores, and no Vcore the board could measure).
+    pub mesh: bool,
     pub bclk_mhz: Option<f64>,
     pub package_watts: Option<f64>,
     /// Real Vcore at the VRM output, when a Super I/O can report it.
@@ -49,6 +51,8 @@ pub struct IntelInfo {
     pub hypervisor_present: bool,
     pub is_known_desktop: bool,
     pub e_core_count: i32,
+    /// Core X (LGA2066): one kind of core, so nothing is called a P-core.
+    pub is_hedt: bool,
 }
 
 /// The AMD facts the window uses (present only on the AMD path).

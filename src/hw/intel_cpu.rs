@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 
 use super::KernelDriver;
 use super::native::{self, cpuid};
@@ -51,6 +51,8 @@ pub struct PackagePowerLimits {
     pub locked: bool,
     pub pl1_enabled: bool,
     pub pl2_enabled: bool,
+    /// How long the CPU averages package power over before PL1 holds it back, in seconds.
+    pub pl1_seconds: f64,
 }
 
 /// Which desktop socket a CPU model belongs to. The tuning paths were validated socket by socket,
@@ -61,6 +63,9 @@ pub enum IntelPlatform {
     Lga1700,
     /// Core Ultra 200S and 200S Plus desktop: Arrow Lake-S.
     Lga1851,
+    /// Core X high-end desktop: Skylake-X and Cascade Lake-X (X299). One kind of core, a mesh in
+    /// place of the ring, and voltage regulators inside the CPU.
+    Lga2066,
     /// A hybrid laptop part (Alder/Raptor/Meteor/Arrow Lake-H/P/U). Same registers, no desktop
     /// board tuning, and the BIOS usually locks it.
     Mobile,
@@ -72,10 +77,38 @@ impl IntelPlatform {
         match self {
             IntelPlatform::Lga1700 => "LGA1700",
             IntelPlatform::Lga1851 => "LGA1851",
+            IntelPlatform::Lga2066 => "LGA2066",
             IntelPlatform::Mobile => "mobile",
             IntelPlatform::Unknown => "unknown",
         }
     }
+}
+
+/// MSR 0x1AD and each physical core's own ratio limit, by its first logical CPU.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TurboState {
+    pub table: u64,
+    /// The core domain's own ratio in the OC mailbox, where the CPU reports one.
+    pub domain_ratio: Option<i32>,
+    pub ceilings: Vec<(i32, Option<i32>)>,
+}
+
+/// The turbo table with just enough of it raised for `limits` to be reachable: nothing where its
+/// highest entry already covers them, else the groups that the cores above it can be active in.
+fn raise_turbo_groups(table: &[i32], cores: &[i32], limits: &[i32]) -> Vec<i32> {
+    let highest = table.iter().copied().max().unwrap_or(0);
+    let top = limits.iter().copied().max().unwrap_or(0);
+    let above = limits.iter().filter(|&&r| r > highest).count() as i32;
+    let mut smaller_group = 0;
+    table
+        .iter()
+        .zip(cores)
+        .map(|(&ratio, &count)| {
+            let needed = above > smaller_group;
+            smaller_group = count;
+            if needed { top } else { ratio }
+        })
+        .collect()
 }
 
 /// Family 6 model to generation name and platform. `brand` tells the Arrow Lake refresh apart,
@@ -93,6 +126,10 @@ pub fn identify_model(model: i32, brand: &str) -> (String, IntelPlatform) {
         0xC6 => ("Core Ultra 200S (Arrow Lake-S)", Lga1851),
         0xC5 => ("Core Ultra 200H/HX (Arrow Lake-H)", Mobile),
         0xB5 => ("Core Ultra 200U (Arrow Lake-U)", Mobile),
+        // 0x55 is also every Xeon Scalable and Xeon W of these generations, whose multipliers are
+        // locked and whose boards are not these; only the Core parts are the X299 desktop ones.
+        0x55 if brand.contains("Core(TM) i9-109") => ("Core X 10000 Series (Cascade Lake-X)", Lga2066),
+        0x55 if brand.contains("Core(TM) i") => ("Core X 7000/9000 Series (Skylake-X)", Lga2066),
         _ => return (format!("Family 6 Model 0x{model:02X}"), Unknown),
     };
     (name.to_string(), platform)
@@ -274,6 +311,13 @@ impl IntelCpu {
         }
     }
 
+    /// This CPU as another platform, so a test does not depend on the machine it runs on.
+    #[cfg(test)]
+    pub(crate) fn on_platform_for_test(mut self, platform: IntelPlatform) -> Self {
+        self.platform = platform;
+        self
+    }
+
     // ------------------------------------------------------------- properties
     pub fn brand_string(&self) -> &str {
         &self.brand_string
@@ -329,9 +373,13 @@ impl IntelCpu {
     pub fn is_lga1700_family(&self) -> bool {
         self.platform == IntelPlatform::Lga1700
     }
-    /// A desktop socket this was validated on: LGA1700 or LGA1851.
+    /// A desktop socket this was validated on: LGA1700, LGA1851 or LGA2066.
     pub fn is_known_desktop(&self) -> bool {
-        matches!(self.platform, IntelPlatform::Lga1700 | IntelPlatform::Lga1851)
+        matches!(self.platform, IntelPlatform::Lga1700 | IntelPlatform::Lga1851 | IntelPlatform::Lga2066)
+    }
+    /// Skylake-X / Cascade Lake-X on LGA2066.
+    pub fn is_hedt(&self) -> bool {
+        self.platform == IntelPlatform::Lga2066
     }
     pub fn platform(&self) -> IntelPlatform {
         self.platform
@@ -497,7 +545,7 @@ impl IntelCpu {
     /// False for "F" parts (i5-14600KF, i7-13700F...), which have no integrated GPU: Intel marks
     /// them with an F in the model-number suffix of the brand string.
     pub fn has_integrated_graphics(&self) -> bool {
-        !Self::brand_says_no_igpu(&self.brand_string)
+        !self.is_hedt() && !Self::brand_says_no_igpu(&self.brand_string)
     }
 
     fn brand_says_no_igpu(brand: &str) -> bool {
@@ -604,6 +652,9 @@ impl IntelCpu {
         if ratios.iter().any(|r| !(8..=120).contains(r)) {
             bail!("Every P-core needs a ratio between 8 and 120.");
         }
+        if self.is_hedt() {
+            return self.write_hedt_ratio_ceilings(&threads, ratios);
+        }
         let top = ratios.iter().copied().max().unwrap_or(0);
         let table_before = self.read_p_core_turbo_table().ok().map(|(t, _)| t);
         let ceilings_before: Vec<(i32, Option<i32>)> = threads
@@ -626,6 +677,79 @@ impl IntelCpu {
                 }
                 return Err(e);
             }
+        }
+        Ok(())
+    }
+
+    /// The per-core limits on LGA2066, leaving the turbo table alone where it already allows them.
+    ///
+    /// These CPUs ship with a different limit on each core (x45 to x47 on the i9-10900X) above a
+    /// table that lowers the ratio as more cores work (x47 for two, x43 for all ten). Raising the
+    /// whole table to the highest limit first, as LGA1700 does, would turn lowering one core into
+    /// an all-core overclock of the other nine. Only a limit above the whole table raises it, and
+    /// then only the groups that many cores can be active in.
+    fn write_hedt_ratio_ceilings(&self, threads: &[i32], ratios: &[i32]) -> Result<()> {
+        let before = self.read_turbo_state()?;
+        let (table, cores) = self.read_p_core_turbo_table()?;
+        let attempt = (|| -> Result<()> {
+            let raised = raise_turbo_groups(&table, &cores, ratios);
+            if raised != table {
+                self.write_verified(Self::MSR_TURBO_RATIO_LIMIT, Self::encode_ratios(&raised)?, self.first_p_thread)?;
+            }
+            for (&t, &r) in threads.iter().zip(ratios) {
+                OcMailbox::new(self.drv.clone(), t).set_core_ratio_ceiling(r)?;
+            }
+            Ok(())
+        })();
+        attempt.map_err(|e| match self.restore_turbo_state(&before) {
+            Ok(()) => anyhow!("{e} Previous ratios restored."),
+            Err(why) => anyhow!("{e} Restoring the previous ratios failed: {why}"),
+        })
+    }
+
+    /// The whole turbo set-up: the table by active cores, and each core's own limit.
+    pub fn read_turbo_state(&self) -> Result<TurboState> {
+        Ok(TurboState {
+            table: self.read_or_throw(Self::MSR_TURBO_RATIO_LIMIT, self.first_p_thread)?,
+            domain_ratio: self.core_domain_ratio(),
+            ceilings: self
+                .p_core_threads()
+                .into_iter()
+                .map(|t| (t, OcMailbox::new(self.drv.clone(), t).read_core_ratio_ceiling()))
+                .collect(),
+        })
+    }
+
+    fn core_domain_ratio(&self) -> Option<i32> {
+        self.mailbox.read_domain(OcMailbox::DOMAIN_CORE).ok().map(|d| d.max_ratio).filter(|&ratio| ratio > 0)
+    }
+
+    /// Puts all of it back. A part that fails does not stop the rest from being tried.
+    pub fn restore_turbo_state(&self, state: &TurboState) -> Result<()> {
+        let table = || -> Result<()> {
+            if self.read_or_throw(Self::MSR_TURBO_RATIO_LIMIT, self.first_p_thread)? != state.table {
+                self.write_verified(Self::MSR_TURBO_RATIO_LIMIT, state.table, self.first_p_thread)?;
+            }
+            Ok(())
+        };
+        let domain = || -> Result<()> {
+            if let Some(ratio) = state.domain_ratio.filter(|&ratio| self.core_domain_ratio() != Some(ratio)) {
+                let mut settings = self.mailbox.read_domain(OcMailbox::DOMAIN_CORE)?;
+                settings.max_ratio = ratio;
+                self.mailbox.write_domain(OcMailbox::DOMAIN_CORE, &settings)?;
+            }
+            Ok(())
+        };
+        let mut failed: Vec<String> = [table(), domain()].into_iter().filter_map(|r| r.err()).map(|e| e.to_string()).collect();
+        for &(t, ceiling) in &state.ceilings {
+            if let Some(ceiling) = ceiling
+                && let Err(e) = OcMailbox::new(self.drv.clone(), t).set_core_ratio_ceiling(ceiling)
+            {
+                failed.push(e.to_string());
+            }
+        }
+        if !failed.is_empty() {
+            bail!("{}", failed.join(" "));
         }
         Ok(())
     }
@@ -907,6 +1031,23 @@ impl IntelCpu {
         Ok(1.0 / (1i32 << (u & 0xF)) as f64)
     }
 
+    /// Seconds per count of MSR 0x610's time windows (MSR 0x606 bits 19:16; 1/1024 s on every CPU
+    /// this tool supports).
+    fn time_unit(&self) -> Result<f64> {
+        let u = self.rapl_power_unit_raw()?;
+        Ok(1.0 / (1u32 << ((u >> 16) & 0xF)) as f64)
+    }
+
+    /// Sets PL1's time window to the nearest one the register can hold, leaving both limits alone.
+    pub fn write_pl1_seconds(&self, seconds: f64) -> Result<()> {
+        let field = time_window_raw(seconds, self.time_unit()?);
+        let v = self.read_or_throw(Self::MSR_PKG_POWER_LIMIT, self.first_p_thread)?;
+        if ((v >> 63) & 1) == 1 {
+            bail!("Package power limits are locked by the BIOS (MSR 0x610 bit 63).");
+        }
+        self.write_verified(Self::MSR_PKG_POWER_LIMIT, (v & !(0x7F << 17)) | (field << 17), self.first_p_thread)
+    }
+
     pub fn read_package_power_limits(&self) -> Result<PackagePowerLimits> {
         let unit = self.power_unit()?;
         let v = self.read_or_throw(Self::MSR_PKG_POWER_LIMIT, self.first_p_thread)?;
@@ -918,6 +1059,7 @@ impl IntelCpu {
             locked: ((v >> 63) & 1) == 1,
             pl1_enabled: ((v >> 15) & 1) == 1,
             pl2_enabled: ((v >> 47) & 1) == 1,
+            pl1_seconds: time_window_seconds((v >> 17) & 0x7F, self.time_unit()?),
         })
     }
 
@@ -1083,11 +1225,48 @@ fn power_limit_raw(watts: f64, unit: f64) -> u64 {
     ((watts / unit).round_ties_even().max(0.0) as u64).min(0x7FFF)
 }
 
+/// MSR 0x610's 7-bit time window: `2^Y * (1 + Z/4)` time units, Y in the low five bits.
+fn time_window_seconds(field: u64, unit: f64) -> f64 {
+    2f64.powi((field & 0x1F) as i32) * (1.0 + ((field >> 5) & 3) as f64 / 4.0) * unit
+}
+
+/// The field whose window is nearest `seconds`: the register only has four steps per doubling.
+fn time_window_raw(seconds: f64, unit: f64) -> u64 {
+    let off = |field: u64| (time_window_seconds(field, unit) - seconds).abs();
+    (0..0x80).min_by(|&a, &b| off(a).total_cmp(&off(b))).unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::fakes::FakeDriver;
     use super::*;
     use crate::hw::oc_mailbox::VfDomainSettings;
+
+    #[test]
+    fn the_time_window_field_takes_the_nearest_step_and_keeps_the_limits() {
+        let unit = 1.0 / 1024.0;
+        for seconds in [1.0, 28.0, 56.0, 96.0, 448.0] {
+            assert_eq!(time_window_seconds(time_window_raw(seconds, unit), unit), seconds);
+        }
+        assert_eq!(time_window_seconds(time_window_raw(29.0, unit), unit), 28.0);
+        for field in 0..0x80 {
+            assert_eq!(time_window_raw(time_window_seconds(field, unit), unit), field);
+        }
+
+        let d = FakeDriver::new();
+        // 550 W for both limits at 1/8 W, both on and clamping, PL1 over 1 s.
+        let before = 0x0042_9130_0015_9130u64;
+        d.state().registers.extend([(0x606, 0x000A_0E03), (0x610, before)]);
+        let c = cpu(&d);
+        assert_eq!(c.read_package_power_limits().unwrap().pl1_seconds, 1.0);
+        c.write_pl1_seconds(56.0).unwrap();
+        let after = c.read_package_power_limits().unwrap();
+        assert_eq!((after.pl1, after.pl2, after.pl1_seconds), (550.0, 550.0, 56.0));
+        assert_eq!(d.state().registers[&0x610] & !(0x7F << 17), before & !(0x7F << 17));
+
+        d.state().registers.insert(0x610, before | 1 << 63);
+        assert!(c.write_pl1_seconds(28.0).is_err(), "a locked register must not be written");
+    }
 
     #[test]
     fn power_limit_field_clamps_instead_of_wrapping() {
@@ -1175,6 +1354,34 @@ mod tests {
         assert_eq!(identify_model(0xB7, "Intel(R) Core(TM) i5-14600KF").1, IntelPlatform::Lga1700);
         assert_eq!(identify_model(0xC5, "Intel(R) Core(TM) Ultra 9 285H").1, IntelPlatform::Mobile);
         assert_eq!(identify_model(0x01, "").1, IntelPlatform::Unknown);
+    }
+
+    #[test]
+    fn core_x_is_lga2066_and_its_xeon_siblings_are_not() {
+        assert_eq!(
+            identify_model(0x55, "Intel(R) Core(TM) i9-10900X CPU @ 3.70GHz"),
+            ("Core X 10000 Series (Cascade Lake-X)".to_string(), IntelPlatform::Lga2066)
+        );
+        assert_eq!(identify_model(0x55, "Intel(R) Core(TM) i9-7900X CPU @ 3.30GHz").1, IntelPlatform::Lga2066);
+        assert_eq!(identify_model(0x55, "Intel(R) Core(TM) i7-7800X CPU @ 3.50GHz").1, IntelPlatform::Lga2066);
+        assert_eq!(identify_model(0x55, "Intel(R) Xeon(R) Gold 6140 CPU @ 2.30GHz").1, IntelPlatform::Unknown);
+        assert_eq!(identify_model(0x55, "Intel(R) Xeon(R) W-2295 CPU @ 3.00GHz").1, IntelPlatform::Unknown);
+    }
+
+    /// The i9-10900X's own table and limits, read on the X299 PRO.
+    #[test]
+    fn lga2066_turbo_table_rises_only_where_a_limit_needs_it() {
+        let table = [47, 46, 43, 43, 43, 43, 43, 43];
+        let cores = [2, 4, 8, 10, 16, 20, 24, 28];
+        let stock = [45, 46, 45, 45, 47, 45, 46, 45, 47, 45];
+        assert_eq!(raise_turbo_groups(&table, &cores, &stock), table, "its own limits change nothing");
+        let mut one_lower = stock;
+        one_lower[0] = 41;
+        assert_eq!(raise_turbo_groups(&table, &cores, &one_lower), table, "lowering a core is no overclock of the rest");
+        let mut one_higher = stock;
+        one_higher[4] = 48;
+        assert_eq!(raise_turbo_groups(&table, &cores, &one_higher), [48, 46, 43, 43, 43, 43, 43, 43]);
+        assert_eq!(raise_turbo_groups(&table, &cores, &[48; 10]), [48, 48, 48, 48, 43, 43, 43, 43]);
     }
 
     #[test]

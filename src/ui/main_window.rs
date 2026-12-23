@@ -287,6 +287,11 @@ impl PreBoot {
     pub(crate) fn always_on_top(&self) -> bool {
         self.prefs.always_on_top
     }
+
+    /// Where the window was closed, if it is to open there.
+    pub(crate) fn position(&self) -> Option<(i32, i32)> {
+        self.prefs.window_position.filter(|_| self.prefs.remember_position)
+    }
 }
 
 pub struct MainWindow {
@@ -370,6 +375,8 @@ pub struct MainWindow {
     window_style_dirty: bool,
     window_style_settle: u8,
     last_children_mask: u8,
+    /// Where the window was on the last frame; a change is what saves its position.
+    last_outer: Option<Rect>,
     fit_pending: u8,
     /// Theme, minimise and close buttons; kept out of the resize border, as WinForms' child
     /// buttons were never part of the form's WM_NCHITTEST area.
@@ -486,6 +493,7 @@ impl MainWindow {
             window_style_dirty: true,
             window_style_settle: 0,
             last_children_mask: 0,
+            last_outer: None,
             fit_pending: 0,
             caption_rect: None,
             scroll_pending: 0,
@@ -647,8 +655,10 @@ impl MainWindow {
 
         self.last_tick = Some(Instant::now());
         self.last_live_tick = Some(Instant::now());
-        if self.model.is_amd() {
-            // Measure BCLK once at start-up on AMD instead of repeating a busy-spin every 3 s.
+        // Boards with a clock generator this can reach have already read it. On every other one the
+        // row is read-only and said "Auto" for good on Intel.
+        if self.model.last_bclk().is_none() {
+            // Measured once at start-up instead of repeating a busy-spin every 3 s.
             self.refresh_bclk();
         }
         self.slow_tick();
@@ -1416,6 +1426,27 @@ impl MainWindow {
         ctx.request_repaint();
     }
 
+    /// Notes where the window is once it has been fitted to its rows, and saves it with the
+    /// preferences shortly after it stops moving.
+    fn remember_position(&mut self, ctx: &egui::Context) {
+        if self.is_preview() || self.minimized || self.fit_pending > 0 || !self.prefs.remember_position {
+            return;
+        }
+        let (outer, maximized, ppp) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().maximized, i.pixels_per_point()));
+        let saved = self.prefs.window_position.is_some();
+        if (outer == self.last_outer && saved) || maximized == Some(true) {
+            return;
+        }
+        self.last_outer = outer;
+        if let Some(rect) = outer {
+            let at = ((rect.min.x * ppp).round() as i32, (rect.min.y * ppp).round() as i32);
+            if self.prefs.window_position != Some(at) {
+                self.prefs.window_position = Some(at);
+                self.save_due = Some(Instant::now() + Duration::from_millis(400));
+            }
+        }
+    }
+
     fn flush_prefs_save(&mut self) {
         if self.is_preview() || self.save_due.is_none() {
             return;
@@ -2076,6 +2107,7 @@ impl eframe::App for MainWindow {
             win::trim_working_set();
         }
 
+        self.remember_position(&ctx);
         let live_refresh = Duration::from_millis(self.prefs.refresh_ms as u64);
         let mut next_wake: Option<Duration> = None;
         if let Some(due) = self.save_due {

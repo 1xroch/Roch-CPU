@@ -1,8 +1,8 @@
 <img src="assets/mark.png" alt="Roch" width="96">
 
-# Roch CPU 1.1.0
+# Roch CPU 1.1.1
 
-CPU and DDR5 memory tuning for Intel LGA1700 (12th–14th Gen), Intel LGA1851 (Core Ultra 200S and 200S Plus) and AMD Ryzen, on Windows and Linux: ratios, voltages, power limits and Curve Optimizer in one compact light/dark window. Available controls depend on your hardware and BIOS.
+CPU and DDR5 memory tuning for Intel LGA1700 (12th–14th Gen), Intel LGA1851 (Core Ultra 200S and 200S Plus), Intel LGA2066 (Core X on X299) and AMD Ryzen, on Windows and Linux: ratios, voltages, power limits and Curve Optimizer in one compact light/dark window. Available controls depend on your hardware and BIOS.
 
 ## Install
 
@@ -19,6 +19,14 @@ If Windows blocks the driver (Memory Integrity or the vulnerable-driver blocklis
 3. `sudo rochcpu --probe` runs the diagnostics directly.
 
 Needs polkit, and kernel lockdown off (it is usually tied to Secure Boot): lockdown refuses MSR and port access to every program. See [Linux notes](docs/linux.md).
+
+## What's new in 1.1.1
+
+- **Intel Core X (LGA2066, X299) support:** CPU, per-core and mesh ratios, core, mesh and uncore voltages, and power limits for Skylake-X and Cascade Lake-X. Write-tested on an i9-10900X and MSI X299 PRO.
+- **PL1 Time Window:** how long the CPU may run above PL1, on every Intel platform here.
+- **Opens where you closed it** (Windows), with a switch in Settings.
+- **Base clock at startup:** Intel systems with no other base clock reading now measure it from the CPU's own cycle counter.
+
 
 ## What's new in 1.1.0
 
@@ -45,8 +53,9 @@ Needs polkit, and kernel lockdown off (it is usually tied to Secure Boot): lockd
 
 ## Features
 
-- **Intel:** P-core, E-core and ring ratios, per-core and per-E-core-cluster ratios, Core/E-core L2/SA/GT voltage and offset, PL1/PL2.
+- **Intel:** P-core, E-core and ring ratios, per-core and per-E-core-cluster ratios, Core/E-core L2/SA/GT voltage and offset, PL1/PL2 and PL1's time window.
 - **Arrow Lake (LGA1851):** the same ratios, per-core ratios, ring and power limits, plus the core voltage offset (with the BIOS's Undervolt Protection off). Arrow Lake has no E-core L2 rail and its iGPU is not on the OC mailbox, so those rows are not shown; a fixed core voltage is BIOS-only. D2D and NGU clocks are set at boot only, in the BIOS.
+- **Core X (LGA2066, X299):** CPU ratio, per-core ratios, mesh ratio, core and mesh voltage and offset, uncore offset, PL1/PL2 and PL1's time window, every one write-tested on an i9-10900X and MSI X299 PRO. The core and mesh regulators are inside the CPU, so these need nothing from the board; the uncore takes an offset only, and base clock is read-only. Reset puts back the BIOS's whole turbo table and each core's own limit. Skylake-X uses the same registers but has not been run.
 - **Board regulators:** on the Z890 AORUS TACHYON ICE (Linux), VCCSA and VNNAON through the board's PMBus regulators. Vcore stays the CPU's.
 - **MSI boards:** CPU Core override through the board regulator (including Richtek RT3628AE at EC-I2C `0x42`), base clock (via external EC clock generator or Intel OC mailbox) and CPU VDD2, each measured after every step (Z690/Z790; not yet mapped on Z890).
 - **Live telemetry & customization:** optional CPU temperature, power draw and Vcore bar above the per-core ratios, plus a Settings window for themes, colors, fonts, scale and opacity.

@@ -300,6 +300,10 @@ pub struct Prefs {
     pub refresh_ms: u32,
     pub show_footer_links: bool,
     pub show_cpu_telemetry: bool,
+    /// Open the window where it was closed.
+    pub remember_position: bool,
+    /// The window's top-left corner, in screen pixels.
+    pub window_position: Option<(i32, i32)>,
 }
 
 impl Default for Prefs {
@@ -321,6 +325,8 @@ impl Default for Prefs {
             refresh_ms: 1000,
             show_footer_links: true,
             show_cpu_telemetry: true,
+            remember_position: true,
+            window_position: None,
         }
     }
 }
@@ -406,6 +412,10 @@ impl Prefs {
         out.push_str(&format!("  \"refresh_ms\": {},\n", self.refresh_ms));
         out.push_str(&format!("  \"show_footer_links\": {},\n", self.show_footer_links));
         out.push_str(&format!("  \"show_cpu_telemetry\": {},\n", self.show_cpu_telemetry));
+        out.push_str(&format!("  \"remember_position\": {},\n", self.remember_position));
+        if let Some((x, y)) = self.window_position {
+            out.push_str(&format!("  \"window_x\": {x},\n  \"window_y\": {y},\n"));
+        }
         out.push_str("  \"light\": {\n");
         write_colors_json(&mut out, &self.light);
         out.push_str("  },\n");
@@ -464,6 +474,12 @@ impl Prefs {
         }
         if let Some(v) = json_bool(&root, "show_cpu_telemetry") {
             p.show_cpu_telemetry = v;
+        }
+        if let Some(v) = json_bool(&root, "remember_position") {
+            p.remember_position = v;
+        }
+        if let (Some(x), Some(y)) = (json_f32(&root, "window_x"), json_f32(&root, "window_y")) {
+            p.window_position = Some((x.round() as i32, y.round() as i32));
         }
         if let Some(JsonVal::Obj(map)) = root.iter().find(|(k, _)| k == "light").map(|(_, v)| v) {
             apply_colors_json(&mut p.light, map);
@@ -734,6 +750,16 @@ impl<'a> Parser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_position_round_trips_and_an_older_file_has_none() {
+        let old = Prefs::from_json_str("{\"opacity\": 1.0}", Prefs::default());
+        assert!(old.remember_position);
+        assert_eq!(old.window_position, None);
+        let moved = Prefs { window_position: Some((-1800, 125)), remember_position: false, ..Prefs::default() };
+        let back = Prefs::from_json_str(&moved.to_json_string(), Prefs::default());
+        assert_eq!((back.window_position, back.remember_position), (Some((-1800, 125)), false));
+    }
 
     #[test]
     fn round_trip_keeps_every_preference() {

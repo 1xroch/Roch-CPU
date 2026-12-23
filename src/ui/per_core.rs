@@ -23,6 +23,7 @@ pub const SIZE: egui::Vec2 = egui::Vec2::new(380.0, 500.0);
 pub struct PerCoreDialog {
     model: Arc<dyn UiModel>,
     cores: Vec<String>,
+    is_hedt: bool,
     /// One box per E-core cluster, with its label ("E-cores 6-9").
     clusters: Vec<(String, String)>,
     status: String,
@@ -36,10 +37,11 @@ pub struct PerCoreDialog {
 }
 
 impl PerCoreDialog {
-    pub fn new(model: Arc<dyn UiModel>, _intel: IntelInfo) -> Self {
+    pub fn new(model: Arc<dyn UiModel>, intel: IntelInfo) -> Self {
         let mut d = Self {
             model,
             cores: Vec::new(),
+            is_hedt: intel.is_hedt,
             clusters: Vec::new(),
             status: String::new(),
             status_tone: Tone::Text,
@@ -174,7 +176,12 @@ impl PerCoreDialog {
             ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
             theme::wrapped_label(
                 ui,
-                "Each core's own ratio. E-cores share a clock in clusters of four, so they are set per cluster.",
+                if self.is_hedt {
+                    "Each core's own limit. With several cores working, CPU Ratio on the main window can hold them lower."
+                } else {
+                    "Each core's own ratio. E-cores share a clock in clusters of four, so they are set per cluster."
+                },
+
                 theme::base(),
                 theme::text(),
                 inner.width(),
@@ -188,10 +195,10 @@ impl PerCoreDialog {
             let header = |ui: &mut Ui, y: f32, title: &str| {
                 theme::paint_text(ui, pos2(inner.min.x, y), Align2::LEFT_TOP, title, theme::bold(), theme::text(), None);
             };
-            header(ui, y, "P-CORES");
+            header(ui, y, if self.is_hedt { "CORES" } else { "P-CORES" });
             y += 20.0;
             for i in 0..self.cores.len() {
-                theme::paint_text(ui, pos2(inner.min.x, y + 6.0), Align2::LEFT_TOP, &format!("P-core {i}"), theme::base(), theme::text(), None);
+                theme::paint_text(ui, pos2(inner.min.x, y + 6.0), Align2::LEFT_TOP, &format!("{} {i}", if self.is_hedt { "Core" } else { "P-core" }), theme::base(), theme::text(), None);
                 let box_rect = Rect::from_min_size(pos2(inner.max.x - 64.0, y + 2.0), vec2(64.0, 24.0));
                 theme::value_box(ui, box_rect, Id::unique(("per-core", i)), &mut self.cores[i], true, false, theme::accent());
                 y += ROW;

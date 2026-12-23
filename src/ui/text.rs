@@ -176,6 +176,14 @@ pub fn format_cpu_vcore(volts: Option<f64>) -> String {
 /// The Intel live line under the header.
 pub fn live_line(live: &LiveReadings) -> String {
     let opt = |v: Option<i32>| v.map(|r| r.to_string()).unwrap_or_else(|| "?".into());
+    if live.mesh {
+        return format!(
+            "Live: Cores x{} Mesh x{} | VID {} V",
+            opt(live.core_ratio),
+            opt(live.ring_ratio),
+            live.core_vid.map(|v| format!("{v:.3}")).unwrap_or_else(|| "?".into()),
+        );
+    }
     format!(
         "Live: P x{} E x{} Ring x{} | VID {} V | {}",
         opt(live.core_ratio),
@@ -228,7 +236,7 @@ pub fn warnings(w: &WarningInputs) -> Vec<&'static str> {
         }
     }
     if w.intel.is_some_and(|i| !i.is_known_desktop) {
-        warns.push("not a known LGA1700 or LGA1851 CPU");
+        warns.push("not a known LGA1700, LGA1851 or LGA2066 CPU");
     }
     if w.amd.is_some_and(|a| !a.is_supported) {
         warns.push("unknown Zen generation: SMU message numbers assumed");
@@ -413,6 +421,8 @@ mod tests {
         assert_eq!(live_line(&live), "Live: P x54 E x? Ring x50 | VID 1.270 V | Vcore unavailable");
         let live = LiveReadings { vcore_vrm: Some(1.2764), ..Default::default() };
         assert_eq!(live_line(&live), "Live: P x? E x? Ring x? | VID ? V | Vcore 1.276 V");
+        let live = LiveReadings { core_ratio: Some(43), ring_ratio: Some(24), core_vid: Some(1.155), mesh: true, ..Default::default() };
+        assert_eq!(live_line(&live), "Live: Cores x43 Mesh x24 | VID 1.155 V");
     }
 
     #[test]
@@ -430,7 +440,7 @@ mod tests {
             oc_locked: false,
             voltage_access_restricted: false,
             mailbox_available: true,
-            intel: Some(IntelInfo { hypervisor_present: false, is_known_desktop: true, e_core_count: 8 }),
+            intel: Some(IntelInfo { hypervisor_present: false, is_known_desktop: true, e_core_count: 8, is_hedt: false }),
             amd: None,
             smu_available: false,
             pbo_allowed: true,
@@ -440,19 +450,19 @@ mod tests {
             driver_loaded: false,
             oc_locked: true,
             mailbox_available: false,
-            intel: Some(IntelInfo { hypervisor_present: true, is_known_desktop: false, e_core_count: 0 }),
+            intel: Some(IntelInfo { hypervisor_present: true, is_known_desktop: false, e_core_count: 0, is_hedt: false }),
             ..base
         });
         assert_eq!(
             join_warnings(&w),
-            "kernel driver not loaded, nothing can be read or written (see Log)  \u{00B7}  BIOS OC Lock set: ratio and voltage writes will be rejected  \u{00B7}  OC mailbox not responding: voltage rows disabled  \u{00B7}  Hypervisor active: read-back values may not reach hardware (see Log)  \u{00B7}  not a known LGA1700 or LGA1851 CPU"
+            "kernel driver not loaded, nothing can be read or written (see Log)  \u{00B7}  BIOS OC Lock set: ratio and voltage writes will be rejected  \u{00B7}  OC mailbox not responding: voltage rows disabled  \u{00B7}  Hypervisor active: read-back values may not reach hardware (see Log)  \u{00B7}  not a known LGA1700, LGA1851 or LGA2066 CPU"
         );
         let restricted = WarningInputs {
             driver_loaded: true,
             oc_locked: false,
             voltage_access_restricted: true,
             mailbox_available: false,
-            intel: Some(IntelInfo { hypervisor_present: true, is_known_desktop: true, e_core_count: 0 }),
+            intel: Some(IntelInfo { hypervisor_present: true, is_known_desktop: true, e_core_count: 0, is_hedt: false }),
             amd: None,
             smu_available: false,
             pbo_allowed: true,

@@ -19,7 +19,7 @@ use crate::hw::ddr5_dimm::Ddr5Dimm;
 use crate::hw::ec_clock_gen::EcClockGen;
 use crate::hw::ec_mailbox::EcMailbox;
 use crate::hw::hypervisor_restrictions;
-use crate::hw::intel_cpu::IntelCpu;
+use crate::hw::intel_cpu::{IntelCpu, TurboState};
 use crate::hw::msi_core_voltage::MsiCoreVoltage;
 use crate::hw::msi_richtek_core_voltage::MsiRichtekCoreVoltage;
 use crate::hw::native::{self, lock};
@@ -44,6 +44,8 @@ pub struct LiveStatus {
     pub e_core_ratio: Option<i32>,
     pub core_vid: Option<f64>,
     pub ring_ratio: Option<i32>,
+    /// `ring_ratio` is a mesh's: a Core X part, with no E-cores and no Vcore for the board to read.
+    pub mesh: bool,
     pub bclk_mhz: Option<f64>,
     pub package_watts: Option<f64>,
     /// Real Vcore at the VRM output, when a Super I/O can report it.
@@ -102,10 +104,19 @@ impl Ctx {
                 return bclk.measure_bclk_mhz(base_ratio, 60);
             }
             let core = self.cpu.get().map(|c| c.first_p_thread()).unwrap_or(0);
-            match bclk.measure_bclk_from_cycles(core, 150)? {
+            let cycles = bclk.measure_bclk_from_cycles(core, 150)?;
+            // On LGA2066 the cycle count reads 0.2-0.3 % low (99.65 against the 99.89 MHz the TSC
+            // and CPU-Z give, i9-10900X), so it only decides whether the clock has moved since
+            // boot; while it has not, the TSC has the better figure.
+            if self.cpu.get().is_some_and(|c| c.is_hedt()) {
+                let boot = bclk.measure_bclk_mhz(base_ratio, 60)?;
+                return Ok(cycles.filter(|v| (v / boot - 1.0).abs() > 0.006).unwrap_or(boot));
+            }
+            match cycles {
                 Some(v) => Ok(v),
                 None => bclk.measure_bclk_mhz(base_ratio, 60),
             }
+
         })();
         match r {
             Ok(v) => {
@@ -145,6 +156,8 @@ impl Ctx {
 pub struct HardwareModel {
     settings: Mutex<Vec<Setting>>,
     asus_control: OnceLock<Arc<AsusBoardControl>>,
+    /// The turbo table and per-core limits as the BIOS left them (LGA2066).
+    startup_turbo: OnceLock<TurboState>,
     core_voltage: OnceLock<Arc<MsiCoreVoltage>>,
     richtek_core_voltage: OnceLock<Arc<MsiRichtekCoreVoltage>>,
     vdd2: OnceLock<Arc<Vdd2Rail>>,
@@ -230,6 +243,7 @@ impl HardwareModel {
         Self {
             settings: Mutex::new(Vec::new()),
             asus_control: OnceLock::new(),
+            startup_turbo: OnceLock::new(),
             core_voltage: OnceLock::new(),
             richtek_core_voltage: OnceLock::new(),
             vdd2: OnceLock::new(),
@@ -599,10 +613,9 @@ impl HardwareModel {
         *lock(&self.super_io_status) = status.clone();
         self.emit(&format!("Super I/O: {status}"));
         let Some(sio) = sio else { return Ok(()) };
-        let sio = Arc::new(
-            sio.with_board_rails(&self.smbios().board_product)
-                .with_ddr4_labels(self.smbios().is_ddr4()),
-        );
+        let sio = sio.with_board_rails(&self.smbios().board_product).with_ddr4_labels(self.smbios().is_ddr4());
+        let hedt = self.cpu().is_some_and(|cpu| cpu.is_hedt());
+        let sio = Arc::new(if hedt { sio.without_vcore() } else { sio });
         let _ = self.super_io.set(sio.clone());
 
         let rails = sio.read_rails();
@@ -723,7 +736,13 @@ impl HardwareModel {
                 self.emit("E-cores are disabled in the BIOS; E-Core Ratio is shown disabled.");
             }
             if !cpu.is_known_desktop() {
-                self.emit("Warning: this CPU is not a known LGA1700 (12th-14th Gen) or LGA1851 (Core Ultra 200S) desktop part. Ratio/voltage controls may not behave as expected.");
+                self.emit("Warning: this CPU is not a known LGA1700 (12th-14th Gen), LGA1851 (Core Ultra 200S) or LGA2066 (Core X) desktop part. Ratio/voltage controls may not behave as expected.");
+            }
+            if cpu.is_hedt() {
+                match cpu.read_turbo_state() {
+                    Ok(state) => _ = self.startup_turbo.set(state),
+                    Err(e) => self.emit(&format!("Turbo table unreadable: {e}")),
+                }
             }
             let oc_locked = cpu.is_oc_locked();
             self.oc_locked.store(oc_locked, Ordering::SeqCst);
@@ -892,20 +911,32 @@ impl HardwareModel {
     // ------------------------------------------------------------------ Intel rows
     fn build_intel_settings(&self, rows: &mut Vec<Setting>) {
         let cpu = self.cpu();
+        let hedt = cpu.as_ref().is_some_and(|c| c.is_hedt());
 
         // ---------------- clocks ----------------
         {
-            let mut s = Setting::new("cpu_ratio", "CPU Ratio (P-Core)", SettingGroup::Clocks);
+            let mut s = Setting::new("cpu_ratio", if hedt { "CPU Ratio" } else { "CPU Ratio (P-Core)" }, SettingGroup::Clocks);
             s.min = 8.0;
             s.max = 120.0;
             s.decimals = 2;
             s.require_read_back = true;
             if let Some(c) = cpu.clone() {
+                // The BIOS's table falls as more cores work and each core has its own limit above
+                // it. Writing back only the all-core ratio would leave every core at that one.
+                if let Some(state) = self.startup_turbo.get().cloned() {
+                    let d = c.clone();
+                    s.restore_default = Some(Arc::new(move || d.restore_turbo_state(&state)));
+                }
                 let r = c.clone();
                 s.read = Arc::new(move || Ok(Some(r.read_p_core_all_core_ratio()? as f64)));
                 s.write = Some(Arc::new(move |v| c.write_p_core_all_core_ratio(v.round_ties_even() as i32)));
             }
-            s.note = Some("All-core P-core multiplier (MSR 0x1AD turbo ratio table). Use Per Core Ratio for the per-active-core-count table.".into());
+            s.note = Some(if hedt {
+                "The ratio with every core working (MSR 0x1AD). Setting it gives every core and every number of active cores this one ratio, so a value below the single-core turbo lowers that too. Reset puts back the BIOS's table and each core's own limit.".into()
+            } else {
+                "All-core P-core multiplier (MSR 0x1AD turbo ratio table). Use Per Core Ratio for the per-active-core-count table.".into()
+            });
+
             s.available = cpu.is_some();
             rows.push(s);
         }
@@ -936,10 +967,13 @@ impl HardwareModel {
                 "All-core E-core multiplier (MSR 0x650).".into()
             });
             s.available = has_e;
-            rows.push(s);
+            // Core X has one kind of core: no row, rather than one that can never apply.
+            if !hedt {
+                rows.push(s);
+            }
         }
         {
-            let mut s = Setting::new("ring_ratio", "Ring Ratio", SettingGroup::Clocks);
+            let mut s = Setting::new("ring_ratio", if hedt { "Mesh Ratio" } else { "Ring Ratio" }, SettingGroup::Clocks);
             s.min = 4.0;
             s.max = 120.0;
             s.decimals = 1;
@@ -949,7 +983,11 @@ impl HardwareModel {
                 s.read = Arc::new(move || Ok(Some(r.read_ring_ratio()?.0 as f64)));
                 s.write = Some(Arc::new(move |v| c.write_ring_ratio(v.round_ties_even() as i32, None)));
             }
-            s.note = Some("Maximum ring/uncore multiplier. Verifies MSR 0x620 and updates the additional mailbox ceiling when one is reported. The running ring clock can be lower than this limit.".into());
+            s.note = Some(if hedt {
+                "Maximum mesh multiplier (MSR 0x620): the cache and memory controllers' clock. The running mesh clock can be lower than this limit.".into()
+            } else {
+                "Maximum ring/uncore multiplier. Verifies MSR 0x620 and updates the additional mailbox ceiling when one is reported. The running ring clock can be lower than this limit.".into()
+            });
             s.available = cpu.is_some();
             rows.push(s);
         }
@@ -974,7 +1012,7 @@ impl HardwareModel {
 
         let add_domain = |id_prefix: &str, name: &str, domain: i32, min_v: f64, max_v: f64, available: bool| -> [Setting; 2] {
             let row_available =
-                available && (domain != OcMailbox::DOMAIN_CORE || !msi || core_voltage.is_some() || richtek_core.is_some());
+                available && (domain != OcMailbox::DOMAIN_CORE || !msi || hedt || core_voltage.is_some() || richtek_core.is_some());
             let mut s = Setting::new(format!("{id_prefix}_v"), format!("{name} Voltage"), SettingGroup::Voltages);
             s.unit = "V".into();
             s.min = min_v;
@@ -1008,6 +1046,8 @@ impl HardwareModel {
                 s.write = Some(Arc::new(move |v| match (&wcv, &wrt, domain == OcMailbox::DOMAIN_CORE) {
                     (Some(reg), _, true) => write_msi_core_override(reg, wc.mailbox(), v),
                     (_, Some(rt), true) => write_msi_richtek_core_override(rt, wc.mailbox(), v),
+                    // What was typed is what the rail gets, whatever offset the BIOS had on it.
+                    _ if hedt => wc.mailbox().set_fixed(domain, v),
                     _ => wc.mailbox().set_override(domain, v),
                 }));
                 let (dc, dcv, drt) = (c.clone(), core_voltage.clone(), richtek_core.clone());
@@ -1030,11 +1070,17 @@ impl HardwareModel {
                         rt_startup.unwrap_or_else(|| rt.verified_baseline()),
                         startup_domain.clone(),
                     ),
+                    _ if hedt => match &startup_domain {
+                        Some(state) => dc.mailbox().write_domain(domain, state),
+                        None => bail!("the start-up voltage state was not read"),
+                    },
                     _ => dc.mailbox().set_override(domain, startup_override.unwrap_or(0.0)),
                 }));
             }
             s.note = Some(restriction.clone().unwrap_or_else(|| {
-                if domain == OcMailbox::DOMAIN_CORE && core_voltage.is_some() {
+                if hedt {
+                    format!("Fixed voltage through Intel OC mailbox domain {domain}. The regulator for it is inside the CPU, so it works on any X299 board{}. It replaces any offset. Enter 0 to put back the start-up setting.", if domain == OcMailbox::DOMAIN_CORE { "; the VID on the live line follows it" } else { "" })
+                } else if domain == OcMailbox::DOMAIN_CORE && core_voltage.is_some() {
                     "CPU-core override written to both the MSI board regulator and Intel OC mailbox, in the same order as MSI Dragon Power. Both targets are read back; a failure rolls the regulator back. Enter 0 to return to adaptive mode.".into()
                 } else if domain == OcMailbox::DOMAIN_CORE && richtek_core.is_some() {
                     "CPU-core fixed VID written to both the MSI Richtek RT3628AE regulator (5 mV steps) and Intel OC mailbox. Both targets are read back and measured Vcore is checked; a failure rolls back. Enter 0 to restore the start-up voltage.".into()
@@ -1120,11 +1166,20 @@ impl HardwareModel {
         let ecore_readable = mb_ok && domain_readable(OcMailbox::DOMAIN_ECORE);
         // Not gated on the E-core count: the L2 rail for that cluster exists and is settable even
         // when the E-cores are switched off in the BIOS, which is exactly what the vendor tool shows.
-        if !arrow_lake || ecore_readable {
+        // Core X has none of these three; its uncore is a domain of its own, 3 (5 and 4 refuse).
+        if !hedt && (!arrow_lake || ecore_readable) {
             rows.extend(add_domain("ecore", "CPU E-Core L2", OcMailbox::DOMAIN_ECORE, 0.600, 1.520, ecore_readable));
         }
-        rows.extend(add_domain("ring", "Ring", OcMailbox::DOMAIN_RING, 0.600, 1.520, mb_ok && domain_readable(OcMailbox::DOMAIN_RING)));
-        rows.extend(add_domain("sa", "SA", OcMailbox::DOMAIN_SA, 0.600, 1.520, mb_ok && domain_readable(OcMailbox::DOMAIN_SA)));
+        rows.extend(add_domain("ring", if hedt { "Mesh" } else { "Ring" }, OcMailbox::DOMAIN_RING, 0.600, 1.520, mb_ok && domain_readable(OcMailbox::DOMAIN_RING)));
+        if hedt {
+            let readable = mb_ok && domain_readable(OcMailbox::DOMAIN_UNCORE);
+            // Offset only: the i9-10900X answers a fixed voltage here with "invalid domain".
+            let [_, offset] = add_domain("uncore", "CPU Uncore", OcMailbox::DOMAIN_UNCORE, 0.600, 1.350, readable);
+            rows.push(offset);
+
+        } else {
+            rows.extend(add_domain("sa", "SA", OcMailbox::DOMAIN_SA, 0.600, 1.520, mb_ok && domain_readable(OcMailbox::DOMAIN_SA)));
+        }
         // No GT rows without an integrated GPU: "F" parts (i5-14600KF and the like) have none, so
         // the GT domain is an empty slot and the rows only showed a meaningless Auto.
         let gt_readable = mb_ok && domain_readable(OcMailbox::DOMAIN_GT);
@@ -1183,7 +1238,10 @@ impl HardwareModel {
         // adds a request the shared VR may or may not honour. Keep the ASUS Cache SVID row (a real
         // board control, built above in place of ring_v); drop the mailbox ring rows.
         let asus_ring = rows.iter().any(|s| s.id == "ring_v" && s.name.ends_with("target"));
-        rows.retain(|s| s.id != "ring_off" && (s.id != "ring_v" || asus_ring));
+        // Core X's mesh does have a rail of its own, so there both rows stay.
+        if !hedt {
+            rows.retain(|s| s.id != "ring_off" && (s.id != "ring_v" || asus_ring));
+        }
 
         // ---------------- power limits ----------------
         if let Some(c) = &cpu {
@@ -1219,6 +1277,26 @@ impl HardwareModel {
             s.available = cpu.is_some();
             rows.push(s);
         }
+
+        let mut s = Setting::new("pl1_time", "PL1 Time Window", SettingGroup::Power);
+        s.unit = "s".into();
+        s.min = 1.0;
+        s.max = 448.0;
+        s.decimals = 2;
+        if let Some(c) = cpu.clone() {
+            let r = c.clone();
+            s.read = Arc::new(move || Ok(Some(r.read_package_power_limits()?.pl1_seconds)));
+            if !locked {
+                s.write = Some(Arc::new(move |v| c.write_pl1_seconds(v)));
+            }
+        }
+        s.note = Some(if locked {
+            "Locked by BIOS (MSR 0x610 bit 63).".into()
+        } else {
+            "How long power is averaged before PL1 holds it back (MSR 0x610). The CPU has four steps per doubling (16, 20, 24, 28, 32...), so the nearest is used.".into()
+        });
+        s.available = cpu.is_some();
+        rows.push(s);
     }
 
     fn add_bclk_row(&self, rows: &mut Vec<Setting>) {
@@ -2055,8 +2133,16 @@ impl HardwareModel {
                 && !verify
                 && !(asus_sa || asus_ecore || asus_ring)
             {
-                self.emit(&format!("{}: register readback verified; actual rail voltage is unverified on this board.", s.name));
+                let uncore = self.super_io().filter(|_| s.id == "uncore_off").and_then(|sio| {
+                    native::sleep_ms(300);
+                    sio.read_voltage(sio.uncore_channel()?)
+                });
+                match uncore {
+                    Some(v) => self.emit(&format!("{}: register readback verified; the board now measures {v:.3} V.", s.name)),
+                    None => self.emit(&format!("{}: register readback verified; actual rail voltage is unverified on this board.", s.name)),
+                }
             }
+
             if s.id == "cpu_ratio" {
                 self.check_effective_p_ratio(s, value.round() as i32);
             }
@@ -2110,12 +2196,12 @@ impl HardwareModel {
             return;
         }
         if observed >= requested {
-            self.emit(&format!("{}: P-cores now reach x{observed} with one core loaded.", s.name));
+            self.emit(&format!("{}: the cores now reach x{observed} with one core loaded.", s.name));
             return;
         }
         s.last_result = Some(format!("set; CPU runs x{observed}"));
         self.emit(&format!(
-            "{}: the turbo table and OC mailbox ceiling read back x{requested}, but the P-cores still reach only x{observed} with one core loaded. \
+            "{}: the turbo table and OC mailbox ceiling read back x{requested}, but the cores still reach only x{observed} with one core loaded. \
              The firmware is capping the running ratio below the table; this usually means the BIOS fixed the CPU ratio at boot. \
              Set the CPU ratio in the BIOS (or set it to Auto / dynamic there) to raise it.",
             s.name
@@ -2190,9 +2276,15 @@ impl HardwareModel {
     }
 
     pub fn restore_all_defaults(&self) -> i32 {
+        let turbo_changed = match (self.cpu(), self.startup_turbo.get()) {
+            (Some(cpu), Some(startup)) => cpu.read_turbo_state().is_ok_and(|now| now != *startup),
+            _ => false,
+        };
         let candidates: Vec<String> = lock(&self.settings)
             .iter()
-            .filter(|s| s.available && !s.read_only() && s.current != s.default_value)
+            .filter(|s| s.available && !s.read_only())
+            // Per-core limits can change under an unchanged all-core ratio.
+            .filter(|s| s.current != s.default_value || (s.id == "cpu_ratio" && turbo_changed))
             .map(|s| s.id.clone())
             .collect();
         candidates
@@ -2217,6 +2309,7 @@ impl HardwareModel {
                 st.core_mhz = Some(r as f64 * st.bclk_mhz.unwrap_or(100.0));
             }
             st.ring_ratio = Some(cpu.read_current_ring_ratio());
+            st.mesh = cpu.is_hedt();
             st.e_core_ratio = cpu.read_max_current_e_ratio();
             if let Ok((j, wrap)) = cpu.read_package_energy() {
                 st.package_watts = self.power_from_energy(j, wrap);
@@ -2583,7 +2676,7 @@ mod tests {
 
     #[test]
     fn disabled_ecore_ratio_is_visible_read_only_and_refuses_writes() {
-        use crate::hw::intel_cpu::LogicalCpu;
+        use crate::hw::intel_cpu::{IntelPlatform, LogicalCpu};
         use crate::hw::KernelDriver;
         use std::any::Any;
         struct StubMsrDriver(u64);
@@ -2613,7 +2706,7 @@ mod tests {
         // E-cores disabled (0 E-cores in topology), stored MSR 0x650 = 45
         let drv: Arc<dyn KernelDriver> = Arc::new(StubMsrDriver(45));
         let topo = vec![LogicalCpu::new(0, 0, 0, true), LogicalCpu::new(1, 1, 0, true)];
-        let cpu = Arc::new(IntelCpu::with_topology(drv, topo).unwrap());
+        let cpu = Arc::new(IntelCpu::with_topology(drv, topo).unwrap().on_platform_for_test(IntelPlatform::Lga1700));
         let hw = model();
         let _ = hw.ctx.cpu.set(cpu);
         let mut rows = Vec::new();
@@ -2633,7 +2726,7 @@ mod tests {
         // E-cores enabled (1 P-core + 1 E-core) -> writable and not disabled
         let drv_on: Arc<dyn KernelDriver> = Arc::new(StubMsrDriver(45));
         let topo_on = vec![LogicalCpu::new(0, 0, 0, true), LogicalCpu::new(1, 8, 4, false)];
-        let cpu_on = Arc::new(IntelCpu::with_topology(drv_on, topo_on).unwrap());
+        let cpu_on = Arc::new(IntelCpu::with_topology(drv_on, topo_on).unwrap().on_platform_for_test(IntelPlatform::Lga1700));
         let hw_on = model();
         let _ = hw_on.ctx.cpu.set(cpu_on);
         let mut rows_on = Vec::new();
@@ -2644,5 +2737,60 @@ mod tests {
         assert!(!ecore_on.read_only());
         assert!(!ecore_on.is_disabled());
         assert_eq!(ecore_on.disabled_label, None);
+    }
+
+    /// Core X on an MSI board, from the registers of an i9-10900X on an X299 PRO: core voltage is
+    /// offered without MSI's Z790 regulator, the uncore gets the one control it takes, and
+    /// Reset puts back a turbo table that one number does not describe.
+    #[test]
+    fn core_x_rows_write_and_reset_to_what_the_bios_left() {
+        use crate::hw::intel_cpu::fakes::FakeDriver;
+        use crate::hw::intel_cpu::{IntelPlatform, LogicalCpu};
+        const TABLE: u64 = 0x2B2B_2B2B_2B2B_2E2F;
+        const UNCORE: u32 = 0x0CC0_0000;
+        let d = FakeDriver::new();
+        {
+            let mut s = d.state();
+            s.registers.insert(IntelCpu::MSR_TURBO_RATIO_LIMIT, TABLE);
+            s.registers.insert(IntelCpu::MSR_UNCORE_RATIO_LIMIT, 0x0718);
+            s.domains.insert(OcMailbox::DOMAIN_UNCORE, UNCORE);
+        }
+        let topology = vec![LogicalCpu::new(0, 0, 0, true), LogicalCpu::new(1, 1, 0, true), LogicalCpu::new(2, 4, 2, true)];
+        let cpu = Arc::new(IntelCpu::with_topology(d.clone(), topology).unwrap().on_platform_for_test(IntelPlatform::Lga2066));
+        let hw = HardwareModel::with_smbios(SmbiosInfo {
+            board_manufacturer: "Micro-Star International Co., Ltd.".into(),
+            board_product: "X299 PRO (MS-7B94)".into(),
+            ..Default::default()
+        });
+        let _ = hw.startup_turbo.set(cpu.read_turbo_state().unwrap());
+        let _ = hw.ctx.cpu.set(cpu);
+        hw.mailbox_available.store(true, Ordering::SeqCst);
+        let mut rows = Vec::new();
+        hw.build_intel_settings(&mut rows);
+        *hw.settings() = rows;
+        hw.refresh_all(true);
+
+        for missing in ["ecore_ratio", "ecore_v", "sa_v", "gt_v", "uncore_v"] {
+            assert!(hw.setting(missing).is_none(), "{missing} does not exist on Core X");
+        }
+        let core_v = hw.setting("core_v").unwrap();
+        assert!(core_v.available && !core_v.read_only(), "core voltage waits for a regulator this board does not have");
+        assert_eq!(hw.setting("ring_ratio").unwrap().name, "Mesh Ratio");
+        assert_eq!(hw.setting("uncore_off").unwrap().current, Some(100.0));
+
+        assert!(hw.apply("uncore_off", 116.0) && hw.restore_default("uncore_off"));
+        assert_eq!(d.state().domains[&OcMailbox::DOMAIN_UNCORE], UNCORE);
+
+        // A fixed voltage is what was typed, not that plus the offset; Reset brings neither back.
+        assert!(hw.apply("core_off", -20.0) && hw.apply("core_v", 1.2));
+        let fixed = OcMailbox::decode(d.state().domains[&OcMailbox::DOMAIN_CORE]);
+        assert!(fixed.override_mode && fixed.offset_volts == 0.0, "the offset is still on top: {fixed}");
+        assert!(hw.restore_default("core_v"));
+        assert_eq!(d.state().domains[&OcMailbox::DOMAIN_CORE], 0);
+
+        assert!(hw.apply("cpu_ratio", 41.0));
+        assert_eq!(d.state().registers[&IntelCpu::MSR_TURBO_RATIO_LIMIT], 0x2929_2929_2929_2929);
+        assert!(hw.restore_default("cpu_ratio"));
+        assert_eq!(d.state().registers[&IntelCpu::MSR_TURBO_RATIO_LIMIT], TABLE);
     }
 }

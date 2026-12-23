@@ -156,6 +156,9 @@ pub fn run(args: &[String]) -> i32 {
     if eq(a0, "--core-offset-probe") {
         return core_offset_probe();
     }
+    if eq(a0, "--core-ceiling-probe") {
+        return core_ceiling_probe();
+    }
     if eq(a0, "--mailbox-scan") {
         return mailbox_scan(&arg_or(args, 1, dir.join("mailbox-scan.txt")));
     }
@@ -246,7 +249,7 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
         let _ = std::fs::write(args.get(1).map(String::as_str).unwrap_or("smb.bin"), &out);
-        let vcore = hw.super_io().and_then(|s| s.read_voltage(s.vcore_index()));
+        let vcore = hw.super_io().and_then(|s| s.read_vcore());
         out!(
             "dumped {} addresses x 256 regs; Vcore {} V",
             addrs.len(),
@@ -640,7 +643,9 @@ fn vcore_test(report_path: &Path) -> i32 {
     let load = Load::start(p_core_count(&cpu));
 
     let r: anyhow::Result<()> = (|| {
-        let vcore_idx = sio.vcore_index();
+        let Some(vcore_idx) = sio.vcore_index() else {
+            anyhow::bail!("This board has no Vcore sensor: the CPU makes its core voltage itself. Watch the VID instead.");
+        };
         let measure = || -> anyhow::Result<(f64, f64)> {
             native::sleep_ms(600);
             let (mut vid_sum, mut vc_sum, mut c, mut vc_c) = (0.0, 0.0, 0, 0);
@@ -1469,10 +1474,69 @@ fn core_offset_probe() -> i32 {
     0
 }
 
+/// Whether this CPU takes a per-core ratio limit (mailbox 0x1D): the last core's raw answers to a
+/// no-change write and to four bins down, the ratio it then runs at under load, and the limit put
+/// back. Only ever lowers a ratio.
+fn core_ceiling_probe() -> i32 {
+    let driver = match crate::hw::open_driver() {
+        Ok(d) => d,
+        Err(e) => {
+            out!("Driver: {e}");
+            return 1;
+        }
+    };
+    let cpu = match IntelCpu::new(driver.clone()) {
+        Ok(c) => c,
+        Err(e) => {
+            out!("CPU: {e}");
+            return 1;
+        }
+    };
+    let Some(&thread) = cpu.p_core_threads().last() else {
+        out!("no P-core found");
+        return 1;
+    };
+    let mb = OcMailbox::new(driver, thread);
+    let read = || mb.execute(OcMailbox::CMD_READ_CORE_RATIO_CEILING, 0, 0, 0);
+    let write = |ratio: u32| mb.execute(OcMailbox::CMD_WRITE_CORE_RATIO_CEILING, 0, 0, ratio);
+    let show = |r: &anyhow::Result<(u8, u32)>| match r {
+        Ok((st, d)) => format!("status 0x{st:02X} data 0x{d:08X}"),
+        Err(e) => e.to_string(),
+    };
+    let Ok((0, original)) = read() else {
+        out!("CPU {thread}: limit unreadable: {}", show(&read()));
+        return 1;
+    };
+    let ratio = original & 0xFF;
+    if ratio == 0 {
+        out!("CPU {thread}: reports no limit of its own; nothing was written.");
+        return 1;
+    }
+    let loaded = || crate::write_test::loaded_ratio(&cpu, thread);
+    out!("CPU {thread}: limit x{ratio} (0x{original:08X}), runs x{} under load", loaded());
+    for (label, wanted) in [("no-change write", ratio), ("four bins down", ratio.saturating_sub(4).max(8))] {
+        out!("{label}: x{wanted}: {}", show(&write(wanted)));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        out!("  reads {}, runs x{} under load", show(&read()), loaded());
+    }
+    let mut back = read();
+    for _ in 0..20 {
+        if matches!(back, Ok((0, d)) if d & 0xFF == ratio) {
+            break;
+        }
+        out!("restore x{ratio}: {}", show(&write(ratio)));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        back = read();
+    }
+    let ok = matches!(back, Ok((0, d)) if d == original);
+    out!("now {}, runs x{} under load: {}", show(&back), loaded(), if ok { "back as found" } else { "NOT as found; reboot to restore it" });
+    if ok { 0 } else { 1 }
+}
+
 /// Lists the switches.
 fn help() -> i32 {
     out!(
-        "Roch CPU {} - CPU and memory tuning for Intel LGA1700 and LGA1851 and AMD Ryzen.
+        "Roch CPU {} - CPU and memory tuning for Intel LGA1700, LGA1851 and LGA2066 and AMD Ryzen.
 Run with no arguments for the window. Everything below needs administrator rights
 (on Linux: run it with sudo). Reports are written beside the program on Windows and to
 the current directory on Linux.
@@ -1482,6 +1546,8 @@ Reporting
   --intel-audit [file]  per-thread Intel register and mailbox readings.
   --core-offset-probe   the core domain's raw answers to a no-change write and to -5 mV,
                         each read back and put back. For telling a lock from a busy CPU.
+  --core-ceiling-probe  whether the CPU takes a per-core ratio limit: one core lowered four bins,
+                        its clock checked under load, then put back.
   --mailbox-scan [file] every OC mailbox domain and the ratio MSRs on every core, raw;
                         read commands only. For mapping a CPU generation this has not seen.
   --asus-audit         ASUS control metadata and measured clocks; no tuning writes.
@@ -1643,8 +1709,9 @@ fn probe_body(hw: &HardwareModel, w: &dyn Fn(&str)) -> anyhow::Result<()> {
         w(&format!("Ring         : max {} min {} current {}", ring.0, ring.1, cpu.read_current_ring_ratio()));
         let pl = cpu.read_package_power_limits()?;
         w(&format!(
-            "Power limits : PL1 {} W (en={}) PL2 {} W (en={}) locked={}",
+            "Power limits : PL1 {} W over {} s (en={}) PL2 {} W (en={}) locked={}",
             pl.pl1,
+            pl.pl1_seconds,
             tf(pl.pl1_enabled),
             pl.pl2,
             tf(pl.pl2_enabled),

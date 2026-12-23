@@ -35,7 +35,8 @@ const MSR_ATOM_TURBO: u32 = 0x650;
 const MSR_RING: u32 = 0x620;
 const MSR_RING_STATUS: u32 = 0x621;
 const MSR_POWER: u32 = 0x610;
-const DOMAINS: [i32; 3] = [OcMailbox::DOMAIN_CORE, OcMailbox::DOMAIN_RING, OcMailbox::DOMAIN_SA];
+const DOMAINS: [i32; 4] =
+    [OcMailbox::DOMAIN_CORE, OcMailbox::DOMAIN_RING, OcMailbox::DOMAIN_UNCORE, OcMailbox::DOMAIN_SA];
 /// The ASUS board-control voltages the rows can write in place of the mailbox ones.
 const ASUS_RAILS: [u32; 4] = [
     AsusBoardControl::CORE_ID,
@@ -230,6 +231,8 @@ struct Loaded {
     ratio: i32,
     ring: i32,
     vid: f64,
+    /// The highest VID of each of `watch`, in its order.
+    vids: Vec<f64>,
 }
 
 fn under_load(cpu: &IntelCpu, busy: &[i32], watch: &[i32]) -> Loaded {
@@ -251,13 +254,14 @@ fn under_load(cpu: &IntelCpu, busy: &[i32], watch: &[i32]) -> Loaded {
         })
         .collect();
     std::thread::sleep(Duration::from_millis(400));
-    let mut out = Loaded { ratio: 0, ring: 0, vid: 0.0 };
+    let mut out = Loaded { ratio: 0, ring: 0, vid: 0.0, vids: vec![0.0; watch.len()] };
     let until = Instant::now() + Duration::from_millis(800);
     while Instant::now() < until {
-        for &c in watch {
+        for (i, &c) in watch.iter().enumerate() {
             if let Some(v) = d.read_msr(MSR_PERF_STATUS, c) {
                 out.ratio = out.ratio.max(((v >> 8) & 0xFF) as i32);
-                out.vid = out.vid.max(((v >> 32) & 0xFFFF) as f64 / 8192.0);
+                out.vids[i] = out.vids[i].max(((v >> 32) & 0xFFFF) as f64 / 8192.0);
+                out.vid = out.vid.max(out.vids[i]);
             }
         }
         if let Some(v) = d.read_msr(MSR_RING_STATUS, cpu.first_p_thread()) {
@@ -270,6 +274,11 @@ fn under_load(cpu: &IntelCpu, busy: &[i32], watch: &[i32]) -> Loaded {
         let _ = t.join();
     }
     out
+}
+
+/// The highest ratio `thread` runs at with only it busy.
+pub fn loaded_ratio(cpu: &IntelCpu, thread: i32) -> i32 {
+    under_load(cpu, &[thread], &[thread]).ratio
 }
 
 fn row(hw: &HardwareModel, id: &str) -> Option<f64> {
@@ -347,7 +356,7 @@ pub fn run(path: &Path) -> i32 {
         return 1;
     };
     if !cpu.is_known_desktop() || hw.oc_locked() {
-        r.line("Refused: not a known LGA1700/LGA1851 desktop part, or the BIOS has OC Lock set.");
+        r.line("Refused: not a known LGA1700/LGA1851/LGA2066 desktop part, or the BIOS has OC Lock set.");
         let _ = std::fs::write(path, &r.text);
         return 1;
     }
@@ -407,6 +416,73 @@ pub fn run(path: &Path) -> i32 {
     if r.failed == 0 { 0 } else { 2 }
 }
 
+/// The two rails only LGA2066 has, tested upwards: two steps of the board's sensor on the uncore,
+/// 10 mV and then a fixed 1.05 V on the mesh, a common setting for meshes clocked higher than the
+/// stock x24. A mesh the BIOS already tunes is left alone, since 1.05 V could be less than it has.
+fn hedt_rails(r: &mut Report, hw: &HardwareModel, cpu: &IntelCpu, sio: &Option<Arc<SuperIo>>) {
+    let channel = sio.as_ref().and_then(|s| s.uncore_channel());
+    let sensor = || {
+        std::thread::sleep(Duration::from_millis(400));
+        channel.and_then(|c| rail_reading(sio, c))
+    };
+    let near = |v: Option<f64>, want: f64| v.is_some_and(|v| (v - want).abs() <= 0.0125);
+    let volts = |v: Option<f64>| v.map_or("n/a".to_string(), |v| format!("{v:.3} V"));
+
+    r.line("");
+    r.line("CPU Uncore Voltage Offset:");
+    let before = sensor();
+    match (row(hw, "uncore_off"), before) {
+        (Some(offset), Some(base)) if base < 1.15 => {
+            if apply(r, hw, "uncore_off", offset + 16.0) {
+                let after = sensor();
+                r.check("the board's uncore sensor follows", near(after, base + 0.016), format!("{} -> {}, asked +16 mV", volts(before), volts(after)));
+            } else {
+                r.check("uncore offset accepted", false, "refused");
+            }
+            hw.restore_default("uncore_off");
+            let back = sensor();
+            r.check(
+                "Reset puts the BIOS's offset back",
+                row(hw, "uncore_off") == Some(offset) && near(back, base),
+                format!("offset {:?} mV, measured {}", row(hw, "uncore_off"), volts(back)),
+            );
+        }
+        (offset, base) => r.note("uncore", format!("offset {offset:?} mV, sensor {}: nothing safe to measure; skipped", volts(base))),
+    }
+
+    let mesh = cpu.mailbox().read_domain(OcMailbox::DOMAIN_RING).ok();
+    let stock = mesh.as_ref().is_some_and(|d| !d.override_mode && d.offset_volts == 0.0)
+        && row(hw, "ring_ratio").is_some_and(|ratio| ratio <= 24.0);
+    if !stock {
+        r.line("");
+        r.note("mesh voltage", "the BIOS already tunes the mesh, or it could not be read; skipped");
+        return;
+    }
+
+    r.line("");
+    r.line("Mesh Voltage Offset:");
+    let held = |off: f64| cpu.mailbox().read_domain(OcMailbox::DOMAIN_RING).is_ok_and(|d| (d.offset_volts * 1000.0 - off).abs() < 1.0);
+    match row(hw, "ring_off") {
+        Some(offset) if apply(r, hw, "ring_off", offset + 10.0) => {
+            r.check("mailbox domain 2 holds it", held(offset + 10.0), "no sensor measures the mesh rail");
+            hw.restore_default("ring_off");
+            r.check("mesh offset restored", held(offset), format!("{offset} mV"));
+        }
+        other => r.check("mesh offset accepted", false, format!("offset {other:?}")),
+    }
+    r.line("Mesh Voltage (fixed):");
+    let start = cpu.mailbox().read_domain(OcMailbox::DOMAIN_RING).ok();
+    if apply(r, hw, "ring_v", 1.05) {
+        let now = cpu.mailbox().read_domain(OcMailbox::DOMAIN_RING).ok();
+        let l = under_load(cpu, &cpu.p_core_threads(), &cpu.p_core_threads());
+        r.check("mailbox domain 2 holds it under load", now.is_some_and(|d| d.override_mode && (d.target_volts - 1.05).abs() < 0.001), format!("mesh ran at x{}", l.ring));
+    } else {
+        r.check("mesh voltage accepted", false, "refused");
+    }
+    hw.restore_default("ring_v");
+    r.check("mesh voltage restored", cpu.mailbox().read_domain(OcMailbox::DOMAIN_RING).ok() == start, format!("{start:?}"));
+}
+
 fn rail_reading(sio: &Option<Arc<SuperIo>>, index: i32) -> Option<f64> {
     let s = sio.clone()?;
     mean(5, || s.read_voltage(index))
@@ -428,6 +504,7 @@ fn tests(r: &mut Report, hw: &HardwareModel, cpu: &Arc<IntelCpu>, dimms: &[Arc<D
     // ---- P-core all-core ratio
     r.line("");
     r.line("CPU Ratio (P-Core):");
+    let turbo_start = cpu.read_turbo_state()?;
     let start = row(hw, "cpu_ratio").ok_or_else(|| anyhow!("cpu_ratio unreadable"))? as i32;
     let target = start - 2;
     if apply(r, hw, "cpu_ratio", target as f64) {
@@ -440,7 +517,13 @@ fn tests(r: &mut Report, hw: &HardwareModel, cpu: &Arc<IntelCpu>, dimms: &[Arc<D
     } else {
         r.check("P-core ratio accepted", false, "refused");
     }
-    apply(r, hw, "cpu_ratio", start as f64);
+    if cpu.is_hedt() {
+        // One number does not describe this start state: a table that falls with active cores.
+        let ok = hw.restore_default("cpu_ratio");
+        r.check("Reset puts the BIOS's turbo table and limits back", ok && cpu.read_turbo_state()? == turbo_start, format!("{turbo_start:?}"));
+    } else {
+        apply(r, hw, "cpu_ratio", start as f64);
+    }
 
     // ---- per-core P ceilings
     r.line("");
@@ -450,7 +533,10 @@ fn tests(r: &mut Report, hw: &HardwareModel, cpu: &Arc<IntelCpu>, dimms: &[Arc<D
         let orig: Vec<i32> = ceilings.iter().map(|c| c.unwrap()).collect();
         let mut wanted = orig.clone();
         let top = *wanted.iter().max().unwrap();
-        wanted.iter_mut().for_each(|w| *w = top.min(54));
+        // Core X cores differ in what they are rated for, so there the others keep their own.
+        if !cpu.is_hedt() {
+            wanted.iter_mut().for_each(|w| *w = top.min(54));
+        }
         wanted[0] = wanted[0] - 4;
         match cpu.write_p_core_ratio_ceilings(&wanted) {
             Ok(()) => {
@@ -510,7 +596,7 @@ fn tests(r: &mut Report, hw: &HardwareModel, cpu: &Arc<IntelCpu>, dimms: &[Arc<D
 
     // ---- ring
     r.line("");
-    r.line("Ring Ratio:");
+    r.line(if cpu.is_hedt() { "Mesh Ratio:" } else { "Ring Ratio:" });
     let start = row(hw, "ring_ratio").ok_or_else(|| anyhow!("ring_ratio unreadable"))? as i32;
     let target = start - 2;
     if apply(r, hw, "ring_ratio", target as f64) {
@@ -534,6 +620,24 @@ fn tests(r: &mut Report, hw: &HardwareModel, cpu: &Arc<IntelCpu>, dimms: &[Arc<D
         }
         apply(r, hw, id, start);
     }
+
+    r.line("");
+    r.line("PL1 Time Window:");
+    let start = row(hw, "pl1_time").ok_or_else(|| anyhow!("pl1_time unreadable"))?;
+    // Both are steps the register has, so what was asked for is what must read back.
+    let target = if start == 28.0 { 56.0 } else { 28.0 };
+    let limits = cpu.read_package_power_limits()?;
+    if apply(r, hw, "pl1_time", target) {
+        let now = cpu.read_package_power_limits()?;
+        r.check(
+            "MSR 0x610 holds it and both limits are unchanged",
+            now.pl1_seconds == target && (now.pl1, now.pl2) == (limits.pl1, limits.pl2),
+            format!("asked {target} s, reads {} s with PL1 {} W and PL2 {} W", now.pl1_seconds, now.pl1, now.pl2),
+        );
+    } else {
+        r.check("pl1_time accepted", false, "refused");
+    }
+    apply(r, hw, "pl1_time", start);
 
     let sio: Option<Arc<SuperIo>> = hw.super_io();
     let rail = |index: i32| -> Option<f64> {
@@ -570,6 +674,8 @@ fn tests(r: &mut Report, hw: &HardwareModel, cpu: &Arc<IntelCpu>, dimms: &[Arc<D
             (-25.0..=-2.0).contains(&delta),
             format!("VID {:.4} -> {:.4} V ({delta:+.1} mV, asked -10 mV; ratio x{} -> x{})", before.vid, after.vid, before.ratio, after.ratio),
         );
+        let each: Vec<String> = before.vids.iter().zip(&after.vids).map(|(b, a)| format!("{:+.0}", (a - b) * 1000.0)).collect();
+        r.note("each core's VID moved by (mV)", each.join(" "));
     } else {
         r.check("core offset accepted", false, "refused");
     }
@@ -589,16 +695,18 @@ fn tests(r: &mut Report, hw: &HardwareModel, cpu: &Arc<IntelCpu>, dimms: &[Arc<D
     if core_locked || !fixed_offered {
         r.note("fixed core voltage", hw.setting("core_v").and_then(|s| s.note).unwrap_or_else(|| "not offered; skipped".into()));
     } else if before.vid > 0.5 && target <= 1.35 {
-        let vcore_idx = sio.as_ref().map(|s| s.vcore_index()).unwrap_or(0);
-        let vcore_before = rail(vcore_idx);
+        let vcore_idx = sio.as_ref().and_then(|s| s.vcore_index());
+        let vcore_before = vcore_idx.and_then(&rail);
         if apply(r, hw, "core_v", target) {
             let after = under_load(cpu, &p_threads, &p_threads);
-            let vcore_after = rail(vcore_idx);
+            let vcore_after = vcore_idx.and_then(&rail);
             r.check(
                 "VID under load follows the fixed target",
                 (after.vid - target).abs() <= 0.02,
                 format!("target {target:.3} V, loaded VID {:.4} V (was {:.4})", after.vid, before.vid),
             );
+            let each: Vec<String> = after.vids.iter().map(|v| format!("{v:.3}")).collect();
+            r.note("each core's VID", each.join(" "));
             r.note(
                 "board Vcore sensor (idle)",
                 format!(
@@ -613,6 +721,11 @@ fn tests(r: &mut Report, hw: &HardwareModel, cpu: &Arc<IntelCpu>, dimms: &[Arc<D
         apply(r, hw, "core_v", 0.0);
     } else {
         r.note("core voltage", format!("loaded VID {:.4} V leaves no safe fixed target; skipped", before.vid));
+    }
+
+    // ---- LGA2066's mesh and uncore
+    if cpu.is_hedt() {
+        hedt_rails(r, hw, cpu, &sio);
     }
 
     // ---- SA

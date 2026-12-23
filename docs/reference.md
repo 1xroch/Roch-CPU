@@ -4,7 +4,7 @@
 
 # Roch CPU
 
-CPU and memory tuning for **Intel LGA1700** (12th/13th/14th Gen on any 600/700-series board) and
+CPU and memory tuning for **Intel LGA1700** (12th/13th/14th Gen on any 600/700-series board), LGA2066 and
 **AMD Ryzen** (Zen 2–Zen 5, AM4/AM5). One dark window, typeable values, a log — the third Roch
 Studio tool, next to [Roch GPU](https://github.com/1xroch/Roch-GPU) and
 [Roch Viewer](https://github.com/1xroch/Roch-Viewer).
@@ -46,7 +46,7 @@ voltages and board rails on one, the SMU's limits and Curve Optimizer on the oth
 | Ring ratio | OC mailbox + MSR 0x620 (the MSR alone is ignored on Alder/Raptor Lake) | same |
 | CPU Core voltage override | Renesas regulator over the MSI EC I²C mailbox, then Intel OC mailbox domain 0 | tested Z790MPOWER and supported MSI 600/700-series boards with a Nuvoton EC; both targets are read back and Vcore is measured |
 | E-core L2 / SA / GT voltage, offset or override | Intel OC mailbox (MSR 0x150) over the CPU's SVID path. There is no Ring voltage row: on LGA1700 the ring runs on the Vcore rail | every board, **if the VRM follows SVID**. On Raptor Lake SA is domain 4 and E-core L2 domain 5; published tables often say 3 |
-| PL1 / PL2 power limits | MSR 0x610 | every board unless locked in BIOS |
+| PL1 / PL2 power limits, PL1 time window | MSR 0x610. The window has four steps per doubling, so the nearest is used | every board unless locked in BIOS |
 | Base clock | the board's clock generator, over the EC's I²C mailbox | MSI 600/700-series with a Nuvoton EC. Read-only elsewhere |
 | CPU VDD2 | the board's regulator, over the same mailbox | same boards; clamped to 1.100–1.450 V |
 | DDR5 VDD / VDDQ / VPP per DIMM | the PMIC on each module over the PCH SMBus | any board leaving the SMBus visible. Vendor-locked (*secure mode*) PMICs read but refuse writes |
@@ -57,6 +57,24 @@ ASUS, ASRock, Gigabyte and MSI. The Super I/O is the one board-specific piece, a
 EC path (MSI) has been exercised on real hardware — the banked Nuvoton and ITE paths are written
 from the documented register layouts and are untested. An unrecognised chip is not an error: the
 tool runs and says in the log what it found.
+
+#### Core X (LGA2066)
+
+Read and write-tested on an i9-10900X (Cascade Lake-X) on an MSI X299 PRO:
+
+* Mailbox domain 0 is the cores, 2 the mesh, 3 the uncore; 1, 4 and 5 answer "not supported". The
+  uncore takes an offset, which the board's own sensor follows (+16 mV asked, +16 mV measured), and
+  refuses a fixed voltage with status 2.
+* A core offset or fixed voltage written once reaches every core: all ten VIDs moved together.
+* Mailbox 0x1C/0x1D hold each core's own ratio limit (x45 to x47 as shipped). 0x18, the turbo
+  control word LGA1700 also wants changed, is an unknown command.
+* The turbo table falls with active cores (x47 for two, x43 for all ten), so the per-core dialog
+  leaves it alone unless a limit is above all of it. Raising it the way LGA1700 does would turn
+  lowering one core into an all-core overclock of the rest.
+* The core voltage never appears on a board sensor. Super I/O input 0, Vcore elsewhere, is VCCIN
+  on the X299 PRO; the Vcore shown is the CPU's VID.
+* Counting core cycles puts the base clock 0.2-0.3 % low here (99.65 MHz against 99.89 from the TSC
+  and CPU-Z), so the TSC figure is shown until the two part by more than 0.6 %.
 
 ### AMD
 

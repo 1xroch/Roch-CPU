@@ -58,6 +58,53 @@ pub fn work_area_at(x: i32, y: i32) -> Option<(i32, i32, i32, i32)> {
     }
 }
 
+/// Whether a window with its corner at `at`, in screen pixels, would have its title bar on a
+/// monitor. A position saved on one since unplugged must not open it out of reach.
+#[cfg(windows)]
+fn on_screen(at: (i32, i32)) -> bool {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint};
+    let probe = POINT { x: at.0.saturating_add(40), y: at.1.saturating_add(10) };
+    // SAFETY: a pure query.
+    !unsafe { MonitorFromPoint(probe, MONITOR_DEFAULTTONULL) }.is_null()
+}
+
+/// Puts the main window back at a saved corner, before it is first shown. In screen pixels, on the
+/// window itself: a position given in points is scaled by whichever monitor the window happens to be
+/// created on, which is not always the one it belongs on.
+#[cfg(windows)]
+pub fn place_window(title: &str, at: (i32, i32)) {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumThreadWindows, GetWindowTextW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    };
+    struct Move<'a> {
+        title: &'a str,
+        at: (i32, i32),
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> i32 {
+        // SAFETY: lparam is the caller's Move, alive for the whole enumeration.
+        let wanted = unsafe { &*(lparam as *const Move) };
+        let mut text = [0u16; 96];
+        // SAFETY: a bounded read of a window title into our buffer.
+        let n = unsafe { GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32) };
+        if n <= 0 || String::from_utf16_lossy(&text[..n as usize]) != wanted.title {
+            return 1;
+        }
+        // SAFETY: moves a window owned by this thread.
+        unsafe {
+            SetWindowPos(hwnd, std::ptr::null_mut(), wanted.at.0, wanted.at.1, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+        };
+        0
+    }
+    if on_screen(at) {
+        let wanted = Move { title, at };
+        // SAFETY: the callback reads `wanted` synchronously.
+        unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(visit), &wanted as *const Move as LPARAM) };
+    }
+}
+
 /// Opens a URL or folder in the default shell handler (`Process.Start` with `UseShellExecute`).
 #[cfg(windows)]
 pub fn open_url(url: &str) {
@@ -246,6 +293,9 @@ pub fn system_dark() -> bool {
 }
 
 #[cfg(not(windows))]
+pub fn place_window(_title: &str, _at: (i32, i32)) {}
+
+#[cfg(not(windows))]
 pub fn trim_working_set() {}
 
 #[cfg(not(windows))]
@@ -302,4 +352,15 @@ pub fn run_confirm_dialog(args: &[String]) -> i32 {
         });
     });
     if result.is_ok() && yes.load(Ordering::SeqCst) { 0 } else { 1 }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::on_screen;
+
+    #[test]
+    fn a_position_on_no_monitor_is_not_restored() {
+        assert!(!on_screen((-200_000, -200_000)));
+        assert!(!on_screen((i32::MAX, i32::MAX)));
+    }
 }

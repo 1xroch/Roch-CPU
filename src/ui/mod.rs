@@ -67,7 +67,12 @@ fn run_window(model: Arc<dyn UiModel>, preview: Option<PreviewOptions>) -> anyho
     eframe::run_native(
         APP_NAME,
         options,
-        Box::new(move |cc| Ok(Box::new(main_window::MainWindow::new(cc, model, preview, icon, preboot)))),
+        Box::new(move |cc| {
+            if let Some(at) = preboot.position() {
+                win::place_window(APP_NAME, at);
+            }
+            Ok(Box::new(main_window::MainWindow::new(cc, model, preview, icon, preboot)))
+        }),
     )
     .map_err(|e| anyhow!("{e}"))
 }
