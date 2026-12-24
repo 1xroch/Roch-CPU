@@ -373,6 +373,10 @@ impl HardwareModel {
     pub fn driver_status(&self) -> String {
         lock(&self.driver_status).clone()
     }
+    /// The way to the hardware was open and has closed for good: on Linux, the root helper stopped.
+    pub fn access_lost(&self) -> bool {
+        self.driver().is_some_and(|d| !d.is_open())
+    }
     pub fn smbus_status(&self) -> String {
         lock(&self.smbus_status).clone()
     }
@@ -1105,7 +1109,15 @@ impl HardwareModel {
             if let (Some(c), true) = (cpu.clone(), mb_ok && available) {
                 let rc = c.clone();
                 o.read = Arc::new(move || Ok(Some((rc.mailbox().read_domain(domain)?.offset_volts * 1000.0).round_ties_even())));
-                o.write = Some(Arc::new(move |v| c.mailbox().set_offset(domain, v / 1000.0)));
+                let wc = c.clone();
+                o.write = Some(Arc::new(move |v| wc.mailbox().set_offset(domain, v / 1000.0)));
+                // The step is finer than the whole millivolts the row shows, so the start-up value is
+                // put back as it was read, not as it was displayed.
+                let startup_offset = domain_cached(domain).map(|d| d.offset_volts);
+                o.restore_default = Some(Arc::new(move || match startup_offset {
+                    Some(volts) => c.mailbox().set_offset(domain, volts),
+                    None => bail!("the start-up voltage offset was not read"),
+                }));
             }
             o.note = Some(
                 restriction
@@ -1911,6 +1923,8 @@ impl HardwareModel {
         }
         match (s.read)() {
             Ok(v) => s.current = v,
+            // Every read fails from here on. "Auto" on every row would be a claim about the hardware.
+            Err(_) if self.access_lost() => {}
             Err(e) => {
                 s.current = None;
                 self.emit(&format!("{}: read failed - {e}", s.name));
@@ -2329,8 +2343,8 @@ impl HardwareModel {
 
     /// Lightweight live CPU package temperature (C), package power (W), and Vcore (V).
     /// Prefers measured VRM Vcore (ASUS EC or Super I/O) and falls back to CPU VID when no
-    /// board rail monitor is available.
-    pub fn read_cpu_telemetry(&self) -> (Option<i32>, Option<f64>, Option<f64>) {
+    /// board rail monitor is available; the last value says which of the two it is.
+    pub fn read_cpu_telemetry(&self) -> (Option<i32>, Option<f64>, Option<f64>, bool) {
         let vrm_vcore = match self.asus_control() {
             Some(a) => a.read_vcore().ok(),
             None => self.super_io().and_then(|s| s.read_vcore()),
@@ -2346,15 +2360,15 @@ impl HardwareModel {
                     .map(|(_, vid)| vid)
                     .filter(|&v| v.is_finite() && v > 0.3 && v < 2.5)
             });
-            return (temp, watts, vcore);
+            return (temp, watts, vcore, vrm_vcore.is_none());
         }
         if let Some(amd) = self.amd() {
             let temp = amd.read_temperature().map(|t| t.round_ties_even() as i32);
             let watts = amd.read_package_energy().ok().and_then(|(j, wrap)| self.power_from_energy(j, wrap));
             let vcore = vrm_vcore.or_else(|| amd.read_core_vid().filter(|&v| v.is_finite() && v > 0.3 && v < 2.5));
-            return (temp, watts, vcore);
+            return (temp, watts, vcore, vrm_vcore.is_none());
         }
-        (None, None, vrm_vcore)
+        (None, None, vrm_vcore, false)
     }
 
     /// Package power from two RAPL energy counter samples; the first call only primes the counter.

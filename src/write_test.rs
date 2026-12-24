@@ -84,6 +84,8 @@ struct Snapshot {
     ring: u64,
     power: u64,
     ceilings: Vec<(i32, Option<i32>)>,
+    /// The turbo control word, two bits of which setting a ratio ceiling turns on.
+    turbo_control: Option<u32>,
     domains: Vec<(i32, Option<u32>)>,
     dimms: Vec<(Option<f64>, Option<f64>, Option<f64>)>,
     /// Board regulator targets (mV) by row id, for the rails the board holds fixed.
@@ -108,6 +110,13 @@ fn vr_targets(_hw: &HardwareModel) -> Vec<(&'static str, u16)> {
     Vec::new()
 }
 
+fn read_turbo_control(cpu: &IntelCpu) -> Option<u32> {
+    match cpu.mailbox().execute(OcMailbox::CMD_READ_MISC_TURBO, 0, 0, 0) {
+        Ok((0, word)) => Some(word),
+        _ => None,
+    }
+}
+
 fn msr(d: &dyn KernelDriver, index: u32, cpu: i32) -> Result<u64> {
     d.read_msr(index, cpu).ok_or_else(|| anyhow!("RDMSR 0x{index:X} on CPU {cpu}: {}", d.last_error().unwrap_or_default()))
 }
@@ -126,6 +135,7 @@ fn take(hw: &HardwareModel, cpu: &IntelCpu, dimms: &[Arc<Ddr5Dimm>]) -> Result<S
             .iter()
             .map(|c| (c.index, OcMailbox::new(cpu.driver().clone(), c.index).read_core_ratio_ceiling()))
             .collect(),
+        turbo_control: read_turbo_control(cpu),
         domains: DOMAINS.iter().map(|&dom| (dom, cpu.mailbox().read_domain(dom).ok().map(|s| OcMailbox::encode(&s)))).collect(),
         dimms: dimms.iter().map(|m| (m.read_vdd(), m.read_vddq(), m.read_vpp())).collect(),
         vr: vr_targets(hw),
@@ -182,6 +192,15 @@ fn restore(hw: &HardwareModel, cpu: &IntelCpu, dimms: &[Arc<Ddr5Dimm>], s: &Snap
             if let Err(e) = mb.set_core_ratio_ceiling(ceiling) {
                 failures.push(format!("CPU {c} ratio ceiling back to x{ceiling}: {e}"));
             }
+        }
+    }
+    // After the ceilings, which set its bits again.
+    if let Some(word) = s.turbo_control
+        && read_turbo_control(cpu) != Some(word)
+    {
+        let wrote = cpu.mailbox().execute(OcMailbox::CMD_WRITE_MISC_TURBO, 0, 0, word);
+        if !matches!(wrote, Ok((0, _))) || read_turbo_control(cpu) != Some(word) {
+            failures.push(format!("turbo control word back to 0x{word:08X}"));
         }
     }
     #[cfg(target_os = "linux")]

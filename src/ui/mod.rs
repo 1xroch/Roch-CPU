@@ -27,8 +27,6 @@ use anyhow::anyhow;
 use eframe::egui::{self, IconData};
 
 pub use model::UiModel;
-#[cfg(not(windows))]
-pub use win::{CONFIRM_ARG, run_confirm_dialog};
 use preview::{PreviewModel, PreviewOptions};
 use text::APP_NAME;
 
@@ -38,14 +36,19 @@ fn app_icon() -> Arc<IconData> {
     Arc::new(icon)
 }
 
-fn native_options(icon: Arc<IconData>, always_on_top: bool) -> eframe::NativeOptions {
+/// The main window's opening and smallest size, in points.
+const OPEN_SIZE: egui::Vec2 = egui::vec2(500.0, 760.0);
+const MIN_SIZE: egui::Vec2 = egui::vec2(480.0, 400.0);
+
+fn native_options(icon: Arc<IconData>, always_on_top: bool, scale: f32) -> eframe::NativeOptions {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(APP_NAME)
         .with_app_id("RochCPU")
         .with_decorations(false)
         .with_resizable(true)
-        .with_inner_size([500.0, 760.0])
-        .with_min_inner_size([480.0, 400.0])
+        // The window is made before the interface scale is set, so it is applied here.
+        .with_inner_size(OPEN_SIZE * scale)
+        .with_min_inner_size(MIN_SIZE * scale)
         .with_icon(icon);
     if always_on_top {
         viewport = viewport.with_always_on_top();
@@ -63,7 +66,7 @@ fn run_window(model: Arc<dyn UiModel>, preview: Option<PreviewOptions>) -> anyho
     // window so driver/CPU/SMBus/Super I/O init overlaps with GL context initialization.
     let preboot = main_window::PreBoot::start(model.clone(), preview.as_ref());
     let icon = app_icon();
-    let options = native_options(icon.clone(), preboot.always_on_top());
+    let options = native_options(icon.clone(), preboot.always_on_top(), preboot.scale());
     eframe::run_native(
         APP_NAME,
         options,

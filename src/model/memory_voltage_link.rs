@@ -1,6 +1,6 @@
 //! Links staged text for the same voltage rail across DIMMs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::setting::{Setting, SettingGroup};
 
@@ -240,8 +240,14 @@ impl MemoryVoltageLink {
     }
 
     /// Validates dirty Sync groups before the caller's explicit Apply. Untouched mixed readings
-    /// remain intact, so changing mode alone does not prevent applying an unrelated control.
-    pub fn validate_for_apply(&self, settings: &[Setting], targets: &Drafts) -> Result<(), Option<String>> {
+    /// remain intact, so changing mode alone does not prevent applying an unrelated control, and nor
+    /// does a DIMM whose last write failed, unless its target is in `retyped`.
+    pub fn validate_for_apply(
+        &self,
+        settings: &[Setting],
+        targets: &Drafts,
+        retyped: &HashSet<String>,
+    ) -> Result<(), Option<String>> {
         if !self.is_synced {
             return Ok(());
         }
@@ -254,7 +260,7 @@ impl MemoryVoltageLink {
             }
             rails_seen.push(rail);
             let group = self.get_group(settings, &source.id).unwrap();
-            if !group.members.iter().any(|s| targets.get(&s.id).is_some_and(|t| is_edited(s, t))) {
+            if !group.members.iter().any(|s| targets.get(&s.id).is_some_and(|t| is_edited(s, t, retyped.contains(&s.id)))) {
                 continue;
             }
             if !group.can_sync {
@@ -289,8 +295,10 @@ impl MemoryVoltageLink {
     }
 }
 
-fn is_edited(setting: &Setting, text: &str) -> bool {
-    if setting.last_error.is_some() && setting.available && !setting.read_only() {
+/// Whether an Apply should write `text` to `setting`: it differs from the reading, or the last write
+/// failed and the same target was typed in again (`retyped`), which asks for another try.
+pub fn is_edited(setting: &Setting, text: &str, retyped: bool) -> bool {
+    if retyped && setting.last_error.is_some() && setting.available && !setting.read_only() {
         return true;
     }
     match (setting.try_parse(text), setting.try_parse(&setting.current_text())) {
@@ -378,11 +386,28 @@ mod tests {
             ("dimma1_vdd".to_string(), "1.200".to_string()),
             ("dimmb1_vdd".to_string(), "1.250".to_string()),
         ]);
-        assert!(link.validate_for_apply(&rows, &targets).is_err());
+        assert!(link.validate_for_apply(&rows, &targets, &HashSet::new()).is_err());
         let same = Drafts::from([
             ("dimma1_vdd".to_string(), "1.200".to_string()),
             ("dimmb1_vdd".to_string(), "1.200".to_string()),
         ]);
-        assert!(link.validate_for_apply(&rows, &same).is_ok());
+        assert!(link.validate_for_apply(&rows, &same, &HashSet::new()).is_ok());
+    }
+
+    #[test]
+    fn a_failed_write_is_tried_again_only_when_asked() {
+        // One DIMM took 1.200 V and the other refused it, so the rail reads mixed.
+        let mut rows = vec![dimm_row("dimma1_vdd", 1.2), dimm_row("dimmb1_vdd", 1.1)];
+        rows[1].last_error = Some("failed".into());
+        let link = MemoryVoltageLink::new(&rows, &grids(&["dimma1_vdd", "dimmb1_vdd"], 800, 5));
+        let shown = Drafts::from([
+            ("dimma1_vdd".to_string(), "1.200".to_string()),
+            ("dimmb1_vdd".to_string(), "1.100".to_string()),
+        ]);
+        assert!(!is_edited(&rows[1], "1.100", false) && is_edited(&rows[1], "1.100", true));
+        // An Apply of some other row must not be refused over it.
+        assert!(link.validate_for_apply(&rows, &shown, &HashSet::new()).is_ok());
+        let retyped = HashSet::from(["dimmb1_vdd".to_string()]);
+        assert!(link.validate_for_apply(&rows, &shown, &retyped).is_err());
     }
 }

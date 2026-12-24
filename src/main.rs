@@ -26,14 +26,11 @@ fn run() -> i32 {
         return ui::run_preview(&args[1..]);
     }
 
-    // Linux: this executable is also the root register helper and the Yes/No prompt.
+    // Linux: this executable is also the root register helper.
     #[cfg(target_os = "linux")]
     {
         if args.first().is_some_and(|a| a == hw::linux::HELPER_ARG) {
             return hw::linux::helper::serve();
-        }
-        if args.first().is_some_and(|a| a == ui::CONFIRM_ARG) {
-            return ui::run_confirm_dialog(&args[1..]);
         }
         if args.first().is_some_and(|a| a == "setup") {
             return hw::linux::setup::run(&args[1..]);

@@ -24,7 +24,12 @@ const EVENT_NS: &str = "http://schemas.microsoft.com/win/2004/08/events/event";
 pub fn read_current_boot() -> (Vec<RestrictedMsrAccess>, String) {
     // The Hyper-V restricted-MSR log is a Windows thing. Under a Linux hypervisor (a guest), the
     // MSR interface itself says what is virtualised by failing.
-    (Vec::new(), "Running under a hypervisor: register readback may be virtualised.".to_string())
+    let status = if super::native::cpuid(1, 0).2 >> 31 != 0 {
+        "Running under a hypervisor: register readback may be virtualised."
+    } else {
+        "No hypervisor: registers are read from the processor itself."
+    };
+    (Vec::new(), status.to_string())
 }
 
 #[cfg(windows)]
@@ -661,6 +666,16 @@ mod tests {
         let access = parse(&xml, boot_utc()).unwrap();
         assert_eq!(access.time_utc.timestamp(), Utc.with_ymd_and_hms(2026, 9, 16, 23, 58, 10).unwrap().timestamp());
         assert!(parse("<Event xmlns='x'><System></Event>", boot_utc()).is_none());
+    }
+
+    /// The kernel looks at the same CPUID bit for this flag.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_status_names_a_hypervisor_only_where_there_is_one() {
+        let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap();
+        let flags = cpuinfo.lines().find(|line| line.starts_with("flags")).unwrap();
+        let virtual_machine = flags.split_whitespace().any(|flag| flag == "hypervisor");
+        assert_eq!(read_current_boot().1.starts_with("Running under a hypervisor"), virtual_machine);
     }
 
     /// Runs the real event-log query (`cargo test -- --ignored`).

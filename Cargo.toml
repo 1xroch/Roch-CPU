@@ -60,3 +60,8 @@ lto = "fat"
 codegen-units = 1
 panic = "unwind"
 strip = "symbols"
+
+# Both close or break the window when the mouse is unplugged at the wrong moment; see vendor/README.md.
+[patch.crates-io]
+winit = { path = "vendor/winit" }
+smithay-clipboard = { path = "vendor/smithay-clipboard" }

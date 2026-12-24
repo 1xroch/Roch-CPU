@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use eframe::egui::{self, Color32, Context, IconData, Pos2, Rect, RichText, Stroke, Ui, ViewportBuilder, ViewportCommand, ViewportId, vec2};
+use eframe::egui::{self, Context, IconData, Pos2, Rect, RichText, Stroke, Ui, ViewportBuilder, ViewportCommand, ViewportId, vec2};
 
 use super::fonts::{self, Family};
 use super::prefs::{
@@ -393,7 +393,7 @@ impl SettingsWindow {
         {
             prefs.ui_scale = percent / 100.0;
         }
-        hint(ui, "Everything at once: text, buttons, spacing and the window itself.");
+        hint(ui, "Everything at once: text, buttons, spacing and the main window.");
 
         section(ui, "Row spacing");
         ui.add(
@@ -413,7 +413,13 @@ impl SettingsWindow {
 
     fn window(ui: &mut Ui, prefs: &mut Prefs) {
         section(ui, "On screen");
-        ui.checkbox(&mut prefs.always_on_top, "Keep the windows above other programs");
+        ui.add_enabled(
+            win::can_stay_on_top(),
+            egui::Checkbox::new(&mut prefs.always_on_top, "Keep the windows above other programs"),
+        );
+        if !win::can_stay_on_top() {
+            hint(ui, "On Wayland a program cannot do this itself. Your desktop's own window rules can.");
+        }
         if cfg!(windows) {
             if ui.checkbox(&mut prefs.remember_position, "Open the window where it was closed").changed() {
                 prefs.window_position = None;
@@ -478,7 +484,8 @@ fn hint(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).small().color(theme::muted()));
 }
 
-/// Keep Settings' own egui widgets legible and consistent in every custom palette.
+/// Keep Settings' own egui widgets legible and consistent in every custom palette. The text colour is
+/// set per widget state: an override would also paint a picked choice, which sits on the accent.
 fn settings_style(ui: &mut Ui) {
     let style = ui.style_mut();
     style.spacing.item_spacing = vec2(8.0, 6.0);
@@ -492,7 +499,8 @@ fn settings_style(ui: &mut Ui) {
     v.window_fill = bg;
     v.extreme_bg_color = theme::disabled_fill();
     v.faint_bg_color = theme::shading();
-    v.override_text_color = Some(text);
+    v.override_text_color = None;
+    v.slider_trailing_fill = true;
     v.selection.bg_fill = brand;
     v.selection.stroke = Stroke::new(1.0, prefs::text_on(brand));
     for w in [
@@ -508,11 +516,13 @@ fn settings_style(ui: &mut Ui) {
         w.fg_stroke = Stroke::new(1.0, text);
         w.corner_radius = egui::CornerRadius::same(4);
     }
+    // egui draws a slider's track and a colour swatch's outline in this one.
+    v.widgets.inactive.bg_fill = border;
     v.widgets.hovered.bg_fill = hover;
     v.widgets.hovered.weak_bg_fill = hover;
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, brand);
     v.widgets.active.bg_fill = brand;
-    v.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    v.widgets.active.weak_bg_fill = hover;
     v.widgets.active.bg_stroke = Stroke::new(1.0, brand);
 }
 

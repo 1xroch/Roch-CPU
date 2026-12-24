@@ -72,7 +72,7 @@ Read and write-tested on an i9-10900X (Cascade Lake-X) on an MSI X299 PRO:
   leaves it alone unless a limit is above all of it. Raising it the way LGA1700 does would turn
   lowering one core into an all-core overclock of the rest.
 * The core voltage never appears on a board sensor. Super I/O input 0, Vcore elsewhere, is VCCIN
-  on the X299 PRO; the Vcore shown is the CPU's VID.
+  on the X299 PRO; the bar above the rows shows the CPU's VID instead, and names it so.
 * Counting core cycles puts the base clock 0.2-0.3 % low here (99.65 MHz against 99.89 from the TSC
   and CPU-Z), so the TSC figure is shown until the two part by more than 0.6 %.
 

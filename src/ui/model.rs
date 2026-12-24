@@ -108,9 +108,10 @@ pub trait UiModel: Send + Sync {
 
     // ---- live
     fn read_live(&self) -> LiveReadings;
-    /// Lightweight CPU package temperature (C), package power (W), and Vcore (V).
-    fn read_cpu_telemetry(&self) -> (Option<i32>, Option<f64>, Option<f64>) {
-        (None, None, None)
+    /// Lightweight CPU package temperature (C), package power (W), and Vcore (V), and whether that
+    /// last one is only the CPU's VID, for want of a board sensor.
+    fn read_cpu_telemetry(&self) -> (Option<i32>, Option<f64>, Option<f64>, bool) {
+        (None, None, None, false)
     }
     /// Blocking base-clock measurement; call from a worker thread.
     fn measure_bclk(&self) -> Option<f64>;
@@ -121,6 +122,11 @@ pub trait UiModel: Send + Sync {
     fn driver_status(&self) -> String;
     /// The kernel driver opened.
     fn driver_loaded(&self) -> bool;
+    /// The driver was loaded and has gone for good. Waits for a hardware call in progress, so ask
+    /// from a worker thread.
+    fn access_lost(&self) -> bool {
+        false
+    }
     /// `Some` on the Intel path.
     fn intel(&self) -> Option<IntelInfo>;
     /// `Some` on the AMD path.

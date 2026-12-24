@@ -50,7 +50,7 @@ fn arg_or(args: &[String], i: usize, default: PathBuf) -> PathBuf {
 /// report that lands silently beside the program looks like a switch that did nothing.
 fn write_file(path: &Path, text: &str) {
     static ANNOUNCED: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
-    match std::fs::write(path, text) {
+    match std::fs::write(path, native_newlines(text).as_ref()) {
         Ok(()) => {
             let mut seen = ANNOUNCED.lock().unwrap_or_else(|e| e.into_inner());
             if !seen.iter().any(|p| p == path) {
@@ -62,11 +62,32 @@ fn write_file(path: &Path, text: &str) {
     }
 }
 
+/// For the checks that write their report as they go and print nothing: says where it is, and on a
+/// failure what its last line says.
+fn reported(path: &Path, run: impl FnOnce(&Path) -> i32) -> i32 {
+    let code = run(path);
+    if let Ok(text) = std::fs::read_to_string(path) {
+        if code != 0
+            && let Some(line) = text.lines().rev().find(|l| !l.trim().is_empty())
+        {
+            out!("{line}");
+        }
+        out!("Written to {}", path.display());
+    }
+    code
+}
+
 fn append_file(path: &Path, text: &str) {
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = f.write_all(text.as_bytes());
+        let _ = f.write_all(native_newlines(text).as_bytes());
     }
+}
+
+/// The reports are put together with CRLF, as .NET's `AppendLine` wrote them on Windows. Elsewhere
+/// the carriage returns only show up as `^M` in an editor or a diff.
+fn native_newlines(text: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(windows) { text.into() } else { text.replace("\r\n", "\n").into() }
 }
 
 fn parse_f64(s: &str) -> Option<f64> {
@@ -147,6 +168,10 @@ pub fn run(args: &[String]) -> i32 {
     if matches!(a0, "--help" | "-h" | "/?") {
         return help();
     }
+    if matches!(a0, "--version" | "-V") {
+        out!("Roch CPU {}", crate::APP_VERSION);
+        return 0;
+    }
     if eq(a0, "--probe") {
         return probe(&arg_or(args, 1, dir.join("probe.txt")));
     }
@@ -163,16 +188,16 @@ pub fn run(args: &[String]) -> i32 {
         return mailbox_scan(&arg_or(args, 1, dir.join("mailbox-scan.txt")));
     }
     if eq(a0, "--intel-audit") {
-        return intel_audit::run(&arg_or(args, 1, dir.join("intel-audit.txt")));
+        return reported(&arg_or(args, 1, dir.join("intel-audit.txt")), intel_audit::run);
     }
     if a0 == "--asus-audit" || a0 == "--asus-bclk-validate" {
-        return asus_audit::run(&dir.join("asus-audit.txt"), a0 == "--asus-bclk-validate");
+        return reported(&dir.join("asus-audit.txt"), |p| asus_audit::run(p, a0 == "--asus-bclk-validate"));
     }
     if a0 == "--asus-voltage-validate" {
-        return asus_audit::validate_voltage(&dir.join("asus-voltage-validation.txt"));
+        return reported(&dir.join("asus-voltage-validation.txt"), asus_audit::validate_voltage);
     }
     if a0 == "--asus-ring-voltage-validate" {
-        return asus_audit::validate_ring_voltage(&dir.join("asus-ring-voltage-validation.txt"));
+        return reported(&dir.join("asus-ring-voltage-validation.txt"), asus_audit::validate_ring_voltage);
     }
     if args.len() > 2 && a0 == "--asus-rail-validate" {
         let id = match args[1].as_str() {
@@ -184,24 +209,24 @@ pub fn run(args: &[String]) -> i32 {
             out!("'{}' is not a number", args[2]);
             return 1;
         };
-        return asus_audit::validate_rail(&dir.join(format!("asus-{}-validation.txt", args[1])), id, volts);
+        return reported(&dir.join(format!("asus-{}-validation.txt", args[1])), |p| asus_audit::validate_rail(p, id, volts));
     }
     if args.len() > 1 && eq(a0, "--intel-validate") {
         let Some(volts) = parse_f64(&args[1]) else {
             out!("'{}' is not a number", args[1]);
             return 1;
         };
-        return intel_audit::validate(&dir.join("intel-validation.txt"), volts);
+        return reported(&dir.join("intel-validation.txt"), |p| intel_audit::validate(p, volts));
     }
     if eq(a0, "--ring-validate") {
-        return intel_audit::validate_ring(&dir.join("ring-validation.txt"));
+        return reported(&dir.join("ring-validation.txt"), intel_audit::validate_ring);
     }
     if args.len() > 1 && eq(a0, "--ecore-validate") {
         let Ok(target) = args[1].parse::<i32>() else {
             out!("'{}' is not a number", args[1]);
             return 1;
         };
-        return intel_audit::validate_e_core(&dir.join("ecore-validation.txt"), target);
+        return reported(&dir.join("ecore-validation.txt"), |p| intel_audit::validate_e_core(p, target));
     }
     if eq(a0, "--windows-audit") {
         let (restrictions, status) = hypervisor_restrictions::read_current_boot();
@@ -496,6 +521,12 @@ pub fn run(args: &[String]) -> i32 {
         return voltage_test(&arg_or(args, 1, dir.join("vtest.txt")));
     }
 
+    const TAKE_VALUES: [&str; 7] =
+        ["--apply", "--smu", "--smn", "--bclk-set", "--intel-validate", "--ecore-validate", "--asus-rail-validate"];
+    if TAKE_VALUES.iter().any(|o| eq(a0, o)) {
+        out!("{a0} needs more after it. Run with --help for its form.");
+        return 1;
+    }
     out!("Unknown option {a0}. Run with --help for the list.");
     1
 }
@@ -1185,38 +1216,42 @@ fn apply_settings(pairs: &[String]) -> i32 {
         hw.on_log(move |m| w(&format!("  log: {m}")));
     }
     hw.initialize();
-    let mut rc = 0;
-    for pair in pairs.chunks(2) {
-        rc = apply_one(&hw, &w, &pair[0], &pair[1]);
-        if rc != 0 {
-            break;
+    // Every pair is read before the first is written: a typing mistake in the last one must not leave
+    // the others applied.
+    let rc = match read_pairs(&hw, pairs) {
+        Ok(work) => work.iter().map(|(id, value)| apply_one(&hw, &w, id, *value)).find(|&rc| rc != 0).unwrap_or(0),
+        Err(reason) => {
+            w(&reason);
+            1
         }
-    }
+    };
     append_file(&report_dir().join("apply.txt"), &native::lock(&sb));
     rc
 }
 
-fn apply_one(hw: &HardwareModel, w: &dyn Fn(&str), id: &str, text: &str) -> i32 {
-    match hw.setting(id) {
-        None => {
-            let ids: Vec<String> = hw.settings().iter().map(|s| s.id.clone()).collect();
-            w(&format!("no row '{id}'. Rows: {}", ids.join(", ")));
-            1
-        }
-        Some(s) => match s.try_parse(text) {
-            None => {
-                w(&format!("'{text}' is not a number"));
-                1
-            }
-            Some(v) => {
-                w(&format!("{}: before = {} {}", s.name, s.current_text(), s.unit));
-                let ok = hw.apply(&s.id, v);
-                let after = hw.setting(&s.id).unwrap();
-                w(&format!("{}: apply {}, now = {} {}", s.name, if ok { "OK" } else { "FAILED" }, after.current_text(), s.unit));
-                if ok { 0 } else { 2 }
-            }
-        },
-    }
+fn read_pairs(hw: &HardwareModel, pairs: &[String]) -> Result<Vec<(String, f64)>, String> {
+    pairs
+        .chunks(2)
+        .map(|pair| {
+            let (id, text) = (&pair[0], &pair[1]);
+            let row = hw.setting(id).ok_or_else(|| {
+                let ids: Vec<String> = hw.settings().iter().map(|s| s.id.clone()).collect();
+                format!("no row '{id}'. Rows: {}", ids.join(", "))
+            })?;
+            let value = row.try_parse(text).ok_or_else(|| format!("'{text}' is not a number"))?;
+            Ok((row.id, value))
+        })
+        .collect()
+}
+
+fn apply_one(hw: &HardwareModel, w: &dyn Fn(&str), id: &str, value: f64) -> i32 {
+    let Some(s) = hw.setting(id) else { return 1 };
+    w(format!("{}: before = {} {}", s.name, s.current_text(), s.unit).trim_end());
+    let ok = hw.apply(id, value);
+    let after = hw.setting(id).unwrap_or(s);
+    let result = if ok { "OK" } else { "FAILED" };
+    w(format!("{}: apply {result}, now = {} {}", after.name, after.current_text(), after.unit).trim_end());
+    if ok { 0 } else { 2 }
 }
 
 /// Dumps the whole SMU power table as index / offset / float, for layout research on a new firmware.
@@ -1543,6 +1578,7 @@ the current directory on Linux.
 
 Reporting
   --probe [file]        hardware readings and current settings; no tuning writes.
+                        Attach this when reporting a board that misbehaves.
   --intel-audit [file]  per-thread Intel register and mailbox readings.
   --core-offset-probe   the core domain's raw answers to a no-change write and to -5 mV,
                         each read back and put back. For telling a lock from a busy CPU.
@@ -1556,12 +1592,18 @@ Reporting
   --ecore-validate N   test E-core ratio (up to 44 and one step above current), restore.
   --intel-validate V   temporary lower P-core ceiling and voltage-target check;
                        closes no apps, requires one instance, restores snapshots.
-                        Attach this when reporting a board that misbehaves.
   --help                this list.
+  --version             the version, and nothing else.
 
 Linux: stop asking for the password at each launch
   setup                 install a root-owned copy and a polkit rule (run with sudo).
   setup --status | --show | --undo
+
+Tuning without the window
+  --apply <row> <value> [<row> <value> ...]
+                        apply rows through the same path the window uses, in order,
+                        in one process (0 restores the value found at start-up, except
+                        where 0 is a value of its own: an offset, a Curve Optimizer count).
 
 Checking a control that seems to do nothing
   --write-test [file]   write every Intel row a small step, measure the effect (clocks under
@@ -1598,10 +1640,6 @@ Buses and sensors
   --smbus-reset         recover an SMBus wedged by another tool (Intel PCH only).
 
 AMD
-  --apply <row> <value> [<row> <value> ...]
-                        apply rows through the same path the window uses, in order,
-                        in one process (0 restores the value found at start-up, except
-                        where 0 is a value of its own: an offset, a Curve Optimizer count).
   --smu <rsmu|mp1|hsmp> <0xMSG> [args]   send one raw mailbox message. Research only:
                         it goes straight to the firmware with no checking.
   --pm-dump [file]      the SMU power table (needs PawnIO).

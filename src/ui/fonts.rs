@@ -253,7 +253,9 @@ pub fn families_from_fc_list(listing: &str) -> Vec<Family> {
             continue;
         }
         let entry = found.entry(family.to_string()).or_default();
-        entry.2 |= spacing.parse::<i32>().is_ok_and(|s| s >= 90);
+        // An emoji font is fixed width too, and has no letters to set a table in.
+        let has_letters = fields.next().is_some_and(|languages| languages.split('|').any(|l| l == "en"));
+        entry.2 |= has_letters && spacing.parse::<i32>().is_ok_and(|s| s >= 90);
         if style.is_empty()
             || style.eq_ignore_ascii_case("Regular")
             || style.eq_ignore_ascii_case("Book")
@@ -287,7 +289,7 @@ pub fn installed_families() -> Vec<Family> {
         .get_or_init(|| {
             let listing = std::process::Command::new("fc-list")
                 .env("LC_ALL", "C")
-                .args(["--format", "%{family[0]}\t%{style[0]}\t%{spacing}\t%{file}\n"])
+                .args(["--format", "%{family[0]}\t%{style[0]}\t%{spacing}\t%{file}\t%{lang}\n"])
                 .output()
                 .ok()
                 .filter(|out| out.status.success())
@@ -321,5 +323,18 @@ mod tests {
         let families = families_from_entries(&entries, dir);
         assert_eq!(families.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), vec!["Consolas", "Arial"]);
         assert_eq!(families[0].bold.as_deref(), Some(dir.join("consolab.ttf").as_path()));
+    }
+
+    #[test]
+    fn only_a_font_with_letters_counts_as_fixed_width() {
+        let families = families_from_fc_list(
+            "Adwaita Mono\tRegular\t100\t/f/AdwaitaMono-Regular.ttf\tde|en|fr\n\
+             Adwaita Mono\tBold\t100\t/f/AdwaitaMono-Bold.ttf\tde|en|fr\n\
+             Noto Color Emoji\tRegular\t100\t/f/NotoColorEmoji.ttf\tund-zsye\n\
+             Liberation Sans\tRegular\t\t/f/LiberationSans-Regular.ttf\ten\n",
+        );
+        let shown: Vec<(&str, bool)> = families.iter().map(|f| (f.name.as_str(), f.monospace)).collect();
+        assert_eq!(shown, [("Adwaita Mono", true), ("Liberation Sans", false), ("Noto Color Emoji", false)]);
+        assert_eq!(families[0].bold.as_deref(), Some(Path::new("/f/AdwaitaMono-Bold.ttf")));
     }
 }

@@ -20,6 +20,7 @@ pub const PAWNIO_URL: &str = "https://pawnio.eu";
 
 pub const RESET_TIP: &str = "Reset changed available writable settings using their recorded startup values or per-control Auto/default actions; discard staged drafts. AMD power limits use CPU stock defaults and Curve Optimizer returns to zero. This does not reset factory BIOS settings.";
 pub const RESET_PROMPT: &str = "Reset changed writable settings to their existing defaults? Voltage overrides may return to Auto.";
+pub const ACCESS_LOST: &str = "The register helper has stopped, so nothing more can be read or written. Open Roch CPU again.";
 pub const MEMORY_HINT: &str = "PMIC targets; same rail only; staged until Apply.";
 pub const SHARED_BOX_TIP: &str = "A shared staged target for this rail. Mixed means the DIMM setpoints or drafts differ; no value is chosen automatically.";
 
@@ -111,14 +112,12 @@ pub fn is_untouched_core_placeholder(s: &Setting, text: &str, core_read_failed: 
     s.id == "core_v" && text.eq_ignore_ascii_case("Not read") && (!s.available || core_read_failed)
 }
 
-pub fn is_memory_target_edited(s: &Setting, text: &str) -> bool {
-    if s.last_error.is_some() && s.available && !s.read_only() {
-        return true;
-    }
-    match (s.try_parse(text), s.try_parse(&s.current_text())) {
-        (Some(target), Some(current)) => (target - current).abs() >= 0.0000001,
-        _ => true,
-    }
+/// Whether Apply passes a row over: its box shows the current reading. After a failed write that
+/// same text, typed in again (`retyped`), asks for another try. It has to be typed: a failed row's
+/// box goes back to its reading, and writing that along with some other row would be a surprise. On
+/// CPU Ratio the reading is one ratio, which written back flattens a table of several.
+pub fn is_unchanged(s: &Setting, text: &str, retyped: bool) -> bool {
+    text.eq_ignore_ascii_case(&s.current_text()) && !(retyped && s.last_error.is_some())
 }
 
 /// Whether a value is above the usual daily-use range and needs a confirmation.
@@ -165,11 +164,12 @@ pub fn format_cpu_power(watts: Option<f64>) -> String {
     }
 }
 
-/// Live CPU core voltage for the readout above the Per-Core Ratio Table.
-pub fn format_cpu_vcore(volts: Option<f64>) -> String {
+/// Live CPU core voltage for the readout above the Per-Core Ratio Table. Without a board sensor for
+/// it the figure is the voltage the CPU asks for, which is not a measurement, so it is named VID.
+pub fn cpu_vcore_line(volts: Option<f64>, is_vid: bool) -> String {
     match volts {
-        Some(v) if v.is_finite() && v > 0.0 => format!("{v:.3} V"),
-        _ => "--".into(),
+        Some(v) if v.is_finite() && v > 0.0 => format!("{}: {v:.3} V", if is_vid { "VID" } else { "Vcore" }),
+        _ => "Vcore: --".into(),
     }
 }
 
@@ -220,7 +220,11 @@ pub struct WarningInputs {
 pub fn warnings(w: &WarningInputs) -> Vec<&'static str> {
     let mut warns = Vec::new();
     if !w.driver_loaded {
-        warns.push("kernel driver not loaded, nothing can be read or written (see Log)");
+        warns.push(if cfg!(windows) {
+            "kernel driver not loaded, nothing can be read or written (see Log)"
+        } else {
+            "no access to the CPU's registers, nothing can be read or written (see Log)"
+        });
     }
     if w.oc_locked {
         warns.push("BIOS OC Lock set: ratio and voltage writes will be rejected");
@@ -369,15 +373,15 @@ mod tests {
     }
 
     #[test]
-    fn memory_edit_detection() {
-        let mut s = writable("dimma1_vdd", "DIMMA1", SettingGroup::Memory);
-        s.decimals = 3;
-        s.current = Some(1.1);
-        assert!(!is_memory_target_edited(&s, "1.100"));
-        assert!(is_memory_target_edited(&s, "1.105"));
-        assert!(is_memory_target_edited(&s, "Mixed"));
-        s.last_error = Some("failed".into());
-        assert!(is_memory_target_edited(&s, "1.100"));
+    fn a_failed_row_is_written_again_only_when_retyped() {
+        let mut s = writable("cpu_ratio", "CPU Ratio", SettingGroup::Clocks);
+        s.current = Some(43.0);
+        let shown = s.current_text();
+        assert!(is_unchanged(&s, &shown, false) && is_unchanged(&s, &shown, true));
+        assert!(!is_unchanged(&s, "44", false));
+        s.last_error = Some("enter a whole-number multiplier.".into());
+        assert!(is_unchanged(&s, &shown, false));
+        assert!(!is_unchanged(&s, &shown, true));
     }
 
     #[test]
@@ -409,10 +413,11 @@ mod tests {
         assert_eq!(format_cpu_power(None), "--");
         assert_eq!(format_cpu_power(Some(f64::NAN)), "--");
         assert_eq!(format_cpu_power(Some(-1.0)), "--");
-        assert_eq!(format_cpu_vcore(Some(1.3104)), "1.310 V");
-        assert_eq!(format_cpu_vcore(None), "--");
-        assert_eq!(format_cpu_vcore(Some(f64::NAN)), "--");
-        assert_eq!(format_cpu_vcore(Some(0.0)), "--");
+        assert_eq!(cpu_vcore_line(Some(1.3104), false), "Vcore: 1.310 V");
+        assert_eq!(cpu_vcore_line(Some(1.3104), true), "VID: 1.310 V");
+        assert_eq!(cpu_vcore_line(None, false), "Vcore: --");
+        assert_eq!(cpu_vcore_line(Some(f64::NAN), false), "Vcore: --");
+        assert_eq!(cpu_vcore_line(Some(0.0), true), "Vcore: --");
     }
 
     #[test]
@@ -453,9 +458,10 @@ mod tests {
             intel: Some(IntelInfo { hypervisor_present: true, is_known_desktop: false, e_core_count: 0, is_hedt: false }),
             ..base
         });
+        assert!(w[0].ends_with("nothing can be read or written (see Log)"));
         assert_eq!(
-            join_warnings(&w),
-            "kernel driver not loaded, nothing can be read or written (see Log)  \u{00B7}  BIOS OC Lock set: ratio and voltage writes will be rejected  \u{00B7}  OC mailbox not responding: voltage rows disabled  \u{00B7}  Hypervisor active: read-back values may not reach hardware (see Log)  \u{00B7}  not a known LGA1700, LGA1851 or LGA2066 CPU"
+            join_warnings(&w[1..]),
+            "BIOS OC Lock set: ratio and voltage writes will be rejected  \u{00B7}  OC mailbox not responding: voltage rows disabled  \u{00B7}  Hypervisor active: read-back values may not reach hardware (see Log)  \u{00B7}  not a known LGA1700, LGA1851 or LGA2066 CPU"
         );
         let restricted = WarningInputs {
             driver_loaded: true,

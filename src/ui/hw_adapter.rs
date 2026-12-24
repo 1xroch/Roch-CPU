@@ -76,7 +76,7 @@ impl UiModel for HardwareModel {
         }
     }
 
-    fn read_cpu_telemetry(&self) -> (Option<i32>, Option<f64>, Option<f64>) {
+    fn read_cpu_telemetry(&self) -> (Option<i32>, Option<f64>, Option<f64>, bool) {
         HardwareModel::read_cpu_telemetry(self)
     }
 
@@ -106,6 +106,10 @@ impl UiModel for HardwareModel {
 
     fn driver_loaded(&self) -> bool {
         self.driver().is_some()
+    }
+
+    fn access_lost(&self) -> bool {
+        HardwareModel::access_lost(self)
     }
 
     fn intel(&self) -> Option<IntelInfo> {

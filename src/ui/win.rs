@@ -1,6 +1,6 @@
 //! The few calls the window makes to the desktop itself: the modal Yes/No prompts, the work
-//! area and opening links. Win32 on Windows; on Linux the prompt is this same program run as a
-//! small dialog window (see [`run_confirm_dialog`]) and links go to `xdg-open`.
+//! area, the light or dark preference and opening links. Win32 on Windows; on Linux links go to
+//! `xdg-open`, and the window draws its prompts itself (see `main_window`).
 
 #[cfg(windows)]
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
@@ -244,27 +244,6 @@ pub fn apply_process_window_style(opacity: f32, dark: bool) {
     unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(visit), &state as *const State as LPARAM) };
 }
 
-/// The argument that runs this executable as the Yes/No prompt (Linux).
-#[cfg(not(windows))]
-pub const CONFIRM_ARG: &str = "--confirm-dialog";
-
-/// A modal Yes/No prompt. Linux has no system message box, so this program opens one of its own
-/// in a child process and waits for the answer, which blocks the caller as `MessageBox` does.
-/// Anything but a clear Yes is No.
-#[cfg(not(windows))]
-pub fn confirm(text: &str, caption: &str, kind: Prompt) -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
-    let kind = match kind {
-        Prompt::Warning => "warning",
-        Prompt::Question => "question",
-    };
-    std::process::Command::new(exe)
-        .args([CONFIRM_ARG, kind, caption, text])
-        .stdin(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.code() == Some(0))
-}
-
 /// No portable way to ask a Wayland compositor for the work area; the caller uses the monitor.
 #[cfg(not(windows))]
 pub fn work_area_at(_x: i32, _y: i32) -> Option<(i32, i32, i32, i32)> {
@@ -287,9 +266,58 @@ pub fn open_url(url: &str) {
     }
 }
 
+/// The desktop's light or dark preference. Asking starts a process, which the window cannot stop for
+/// every couple of seconds, so only the first call waits for the answer. Later ones say what is known
+/// and ask again on the side, which puts a change on screen one check later.
 #[cfg(not(windows))]
 pub fn system_dark() -> bool {
-    false
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+    const UNKNOWN: u8 = 0;
+    const LIGHT: u8 = 1;
+    const DARK: u8 = 2;
+    static KNOWN: AtomicU8 = AtomicU8::new(UNKNOWN);
+    static ASKING: AtomicBool = AtomicBool::new(false);
+    let learn = |dark: bool| KNOWN.store(if dark { DARK } else { LIGHT }, Ordering::SeqCst);
+
+    let known = KNOWN.load(Ordering::SeqCst);
+    if known == UNKNOWN {
+        let dark = ask_system_dark();
+        learn(dark);
+        return dark;
+    }
+    if !ASKING.swap(true, Ordering::SeqCst) {
+        let spawned = std::thread::Builder::new().name("RochCPU theme".into()).spawn(move || {
+            learn(ask_system_dark());
+            ASKING.store(false, Ordering::SeqCst);
+        });
+        if spawned.is_err() {
+            ASKING.store(false, Ordering::SeqCst);
+        }
+    }
+    known == DARK
+}
+
+/// The GNOME setting, which most desktops keep in step with their own, else the GTK theme's name.
+/// A desktop with neither gets the app's own default (light).
+#[cfg(not(windows))]
+fn ask_system_dark() -> bool {
+    let scheme = std::process::Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", "color-scheme"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).to_lowercase());
+    match scheme {
+        Some(scheme) => scheme.contains("dark"),
+        None => std::env::var("GTK_THEME").is_ok_and(|t| t.to_lowercase().contains("dark")),
+    }
+}
+
+/// Whether a window may put itself above the others. Wayland gives a program no way to ask.
+pub fn can_stay_on_top() -> bool {
+    let set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    cfg!(windows) || !(set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET"))
 }
 
 #[cfg(not(windows))]
@@ -300,59 +328,6 @@ pub fn trim_working_set() {}
 
 #[cfg(not(windows))]
 pub fn apply_process_window_style(_opacity: f32, _dark: bool) {}
-
-/// `--confirm-dialog <warning|question> <caption> <text>`: a small window with the text and
-/// Yes/No. Exit code 0 is Yes, 1 is No or closed. On a warning, No has the focus, as
-/// `MB_DEFBUTTON2` gives it on Windows.
-#[cfg(not(windows))]
-pub fn run_confirm_dialog(args: &[String]) -> i32 {
-    use eframe::egui;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let warning = args.first().is_some_and(|k| k == "warning");
-    let caption = args.get(1).cloned().unwrap_or_else(|| super::text::APP_NAME.to_string());
-    let text = args.get(2).cloned().unwrap_or_default();
-    let yes = Arc::new(AtomicBool::new(false));
-    let answer = yes.clone();
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(&caption)
-            .with_app_id("RochCPU")
-            .with_inner_size([440.0, 200.0])
-            .with_resizable(false)
-            .with_icon(super::app_icon()),
-        centered: true,
-        persist_window: false,
-        ..Default::default()
-    };
-    let result = eframe::run_ui_native(&caption, options, move |ui, _frame| {
-        let ctx = ui.ctx().clone();
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(if warning { "!" } else { "?" }).size(28.0).strong());
-                ui.add(egui::Label::new(&text).wrap());
-            });
-            ui.add_space(12.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let no = ui.add_sized([80.0, 26.0], egui::Button::new("No"));
-                let yes = ui.add_sized([80.0, 26.0], egui::Button::new("Yes"));
-                if ui.memory(|m| m.focused().is_none()) {
-                    if warning { no.request_focus() } else { yes.request_focus() }
-                }
-                if yes.clicked() {
-                    answer.store(true, Ordering::SeqCst);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                if no.clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            });
-        });
-    });
-    if result.is_ok() && yes.load(Ordering::SeqCst) { 0 } else { 1 }
-}
 
 #[cfg(all(test, windows))]
 mod tests {

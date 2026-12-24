@@ -26,7 +26,7 @@ impl Report {
     pub(crate) fn log(&self, line: &str) {
         let mut t = lock(&self.text);
         t.push_str(line);
-        t.push_str("\r\n");
+        t.push_str(if cfg!(windows) { "\r\n" } else { "\n" });
         let _ = std::fs::write(&self.path, t.as_bytes());
     }
 }

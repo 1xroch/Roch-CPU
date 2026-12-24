@@ -5,7 +5,7 @@
 //! `~/.config/RochCPU/settings.json` on Linux; if no `settings.json` exists yet, the legacy
 //! `theme.txt` choice is carried over automatically.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use eframe::egui::Color32;
 
@@ -384,10 +384,7 @@ impl Prefs {
         let path = Self::settings_path().ok_or_else(|| {
             anyhow::anyhow!("No settings folder: LOCALAPPDATA (Windows) or HOME (Linux) is not set.")
         })?;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::write(&path, self.to_json_string())?;
+        replace_file(&path, &self.to_json_string())?;
         // Keep legacy theme.txt updated too so downgrading keeps light/dark mode.
         if let Some(legacy) = Self::legacy_theme_path() {
             let dark = self.theme.is_dark(super::win::system_dark());
@@ -504,6 +501,24 @@ fn apply_colors_json(colors: &mut Colors, map: &[(String, JsonVal)]) {
             colors.set(role, c);
         }
     }
+}
+
+/// Puts `text` at `path` whole or not at all: a full disk or a lost process halfway through the
+/// file would take every setting with it.
+fn replace_file(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    // Through a symlink, as a dotfiles folder leaves one, to the file itself.
+    let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let mut name = target.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let temporary = target.with_file_name(name);
+    let written = std::fs::write(&temporary, text).and_then(|()| std::fs::rename(&temporary, &target));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
 }
 
 fn escape_json(s: &str) -> String {

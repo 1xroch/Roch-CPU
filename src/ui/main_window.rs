@@ -22,7 +22,7 @@ use super::settings_window::SettingsWindow;
 use super::text::{self, APP_NAME, APP_VERSION};
 use super::theme::{self, Caption, Tone};
 use super::win::{self, Prompt};
-use crate::model::memory_voltage_link::{Drafts, MemoryVoltageLink};
+use crate::model::memory_voltage_link::{Drafts, MemoryVoltageLink, is_edited};
 use crate::model::setting::{Setting, SettingGroup};
 
 const RESIZE_BORDER: f32 = 6.0;
@@ -56,23 +56,31 @@ fn spawn_poll_worker(
         .name("RochCPU poll".into())
         .stack_size(256 * 1024)
         .spawn(move || {
-            let mut last_live: Option<(Option<i32>, Option<i32>, Option<i32>)> = None;
+            let mut last_live: Option<(Option<i32>, Option<i32>, Option<i32>, bool)> = None;
             while let Ok(req) = req_rx.recv() {
+                if model.access_lost() {
+                    let _ = tx.send(Event::AccessLost);
+                    ctx.request_repaint();
+                    live_busy.store(false, Ordering::SeqCst);
+                    bclk_busy.store(false, Ordering::SeqCst);
+                    break;
+                }
                 match req {
                     PollReq::Live => {
                         let mut changed = false;
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             if !applying.load(Ordering::SeqCst) {
-                                let (temp_c, power_w, vcore_v) = model.read_cpu_telemetry();
+                                let (temp_c, power_w, vcore_v, vid) = model.read_cpu_telemetry();
                                 let key = (
                                     temp_c,
                                     power_w.map(|w| (w * 10.0).round() as i32),
                                     vcore_v.map(|v| (v * 1000.0).round() as i32),
+                                    vid,
                                 );
                                 if last_live != Some(key) {
                                     last_live = Some(key);
                                     changed = true;
-                                    let _ = tx.send(Event::LiveTelemetry { temp_c, power_w, vcore_v });
+                                    let _ = tx.send(Event::LiveTelemetry { temp_c, power_w, vcore_v, vid });
                                 }
                             }
                         }));
@@ -160,8 +168,9 @@ enum Event {
     RowApplied { id: String, ok: bool, ignored: bool },
     RestoreReadback,
     SlowRefreshed { rows: Vec<Setting> },
-    LiveTelemetry { temp_c: Option<i32>, power_w: Option<f64>, vcore_v: Option<f64> },
+    LiveTelemetry { temp_c: Option<i32>, power_w: Option<f64>, vcore_v: Option<f64>, vid: bool },
     HardwareDone { status: String, error: bool },
+    AccessLost,
 }
 
 /// Which text box has focus: a setting row or a shared DIMM rail editor.
@@ -169,6 +178,29 @@ enum Event {
 enum BoxKey {
     Row(String),
     Shared(String),
+}
+
+/// What Apply would do with the boxes as they stand.
+#[derive(Default)]
+struct ApplyPlan {
+    work: Vec<(String, f64)>,
+    rejected: i32,
+    /// Rows left out, and what to say beside them.
+    notes: Vec<(String, &'static str, Tone)>,
+    log: Vec<String>,
+}
+
+/// A Yes/No question, and what hangs on it.
+struct Question {
+    text: String,
+    kind: Prompt,
+    about: About,
+}
+
+enum About {
+    Reset,
+    /// A value above the usual range for this row.
+    Risky { id: String, value: f64 },
 }
 
 /// The right-hand column of a row: live reading, idle text or the last apply result.
@@ -288,6 +320,10 @@ impl PreBoot {
         self.prefs.always_on_top
     }
 
+    pub(crate) fn scale(&self) -> f32 {
+        self.prefs.ui_scale
+    }
+
     /// Where the window was closed, if it is to open there.
     pub(crate) fn position(&self) -> Option<(i32, i32)> {
         self.prefs.window_position.filter(|_| self.prefs.remember_position)
@@ -315,6 +351,9 @@ pub struct MainWindow {
     sections: Vec<Section>,
     /// What each box shows; survives a rebuild (the .NET `_settingDrafts`).
     drafts: HashMap<String, String>,
+    /// Rows typed in (or staged) since their text last came from the hardware. A row whose write
+    /// failed is written again only if it is one of these, never as a side effect of the next Apply.
+    typed: HashSet<String>,
     labels: HashMap<String, RowLabel>,
     /// When each row last showed an apply result in its range label, so the live reading leaves it up for a while.
     row_results: HashMap<String, Instant>,
@@ -335,6 +374,8 @@ pub struct MainWindow {
 
     status: (String, bool),
     applying: bool,
+    /// See [`UiModel::access_lost`]. Nothing brings it back but starting again.
+    access_lost: bool,
     applying_flag: Arc<AtomicBool>,
     close_when_done: bool,
     controls_enabled: bool,
@@ -351,6 +392,8 @@ pub struct MainWindow {
     live_temp_c: Option<i32>,
     live_power_w: Option<f64>,
     live_vcore_v: Option<f64>,
+    /// The figure above is the CPU's VID: this board has no sensor for Vcore that can be read.
+    live_vcore_is_vid: bool,
     minimized: bool,
     startup_trimmed: bool,
     ready_at: Option<Instant>,
@@ -364,6 +407,10 @@ pub struct MainWindow {
 
     per_core: Option<PerCoreDialog>,
     curve: Option<CurveOptimizerDialog>,
+    /// The question drawn over the window, where the system has no message box for it.
+    question: Option<Question>,
+    /// Risky values this Apply has already asked about: row, value, whether to go ahead.
+    answers: Vec<(String, f64, bool)>,
     prefs: Prefs,
     applied_font: String,
     applied_dark: bool,
@@ -378,6 +425,9 @@ pub struct MainWindow {
     /// Where the window was on the last frame; a change is what saves its position.
     last_outer: Option<Rect>,
     fit_pending: u8,
+    /// The size in points to give the window back after a scale change, when that change was made, and
+    /// until it is done the pass it was made in.
+    rescaled: Option<(Option<u64>, Instant, Vec2)>,
     /// Theme, minimise and close buttons; kept out of the resize border, as WinForms' child
     /// buttons were never part of the form's WM_NCHITTEST area.
     caption_rect: Option<Rect>,
@@ -443,6 +493,7 @@ impl MainWindow {
             rows: Vec::new(),
             sections: Vec::new(),
             drafts: HashMap::new(),
+            typed: HashSet::new(),
             labels: HashMap::new(),
             row_results: HashMap::new(),
             row_tips: HashMap::new(),
@@ -458,6 +509,7 @@ impl MainWindow {
             has_memory_section: false,
             status: (String::new(), false),
             applying: false,
+            access_lost: false,
             applying_flag,
             close_when_done: false,
             controls_enabled: true,
@@ -472,6 +524,7 @@ impl MainWindow {
             live_temp_c: None,
             live_power_w: None,
             live_vcore_v: None,
+            live_vcore_is_vid: false,
             minimized: false,
             startup_trimmed: false,
             ready_at: None,
@@ -482,6 +535,8 @@ impl MainWindow {
             box_ids: HashSet::new(),
             per_core: None,
             curve: None,
+            question: None,
+            answers: Vec::new(),
             applied_font: prefs.font_family.clone(),
             applied_dark: dark,
             applied_on_top: prefs.always_on_top,
@@ -495,6 +550,7 @@ impl MainWindow {
             last_children_mask: 0,
             last_outer: None,
             fit_pending: 0,
+            rescaled: None,
             caption_rect: None,
             scroll_pending: 0,
         };
@@ -557,10 +613,11 @@ impl MainWindow {
         self.apply_enabled = false;
         self.reset_enabled = false;
         self.per_core_enabled = false;
-        let (temp_c, power_w, vcore_v) = self.model.read_cpu_telemetry();
+        let (temp_c, power_w, vcore_v, vid) = self.model.read_cpu_telemetry();
         self.live_temp_c = temp_c;
         self.live_power_w = power_w;
         self.live_vcore_v = vcore_v;
+        self.live_vcore_is_vid = vid;
         self.build_rows();
         self.set_status("UI preview - no hardware access", false);
         self.append_log("UI preview: hardware model, drivers and refresh timers are not initialized.");
@@ -774,6 +831,7 @@ impl MainWindow {
                     self.set_row_status(&id, status, if ok && !ignored { Tone::Ok } else { Tone::Danger });
                     let shown = self.core_display_text(&s);
                     self.drafts.insert(id.clone(), shown);
+                    self.typed.remove(&id);
                     self.pending_memory.remove(&id);
                 }
                 Event::RestoreReadback => {
@@ -787,14 +845,29 @@ impl MainWindow {
                         self.apply_slow_refresh(rows);
                     }
                 }
-                Event::LiveTelemetry { temp_c, power_w, vcore_v } => {
+                Event::LiveTelemetry { temp_c, power_w, vcore_v, vid } => {
                     self.live_temp_c = temp_c;
                     if let Some(w) = power_w {
                         self.live_power_w = Some(w);
                     }
                     if let Some(v) = vcore_v {
                         self.live_vcore_v = Some(v);
+                        self.live_vcore_is_vid = vid;
                     }
+                }
+                Event::AccessLost => {
+                    self.access_lost = true;
+                    self.append_log(text::ACCESS_LOST);
+                    self.header.warn = Some(text::ACCESS_LOST.into());
+                    self.set_status("No access to the hardware", true);
+                    self.set_controls_enabled(self.controls_enabled);
+                    self.per_core_enabled = false;
+                    // No figure is live any more.
+                    self.live_temp_c = None;
+                    self.live_power_w = None;
+                    self.live_vcore_v = None;
+                    self.last_tick = None;
+                    self.last_live_tick = None;
                 }
                 Event::HardwareDone { status, error } => {
                     self.set_status(status, error);
@@ -802,8 +875,10 @@ impl MainWindow {
                     self.typed_while_applying.clear();
                     self.applying = false;
                     self.applying_flag.store(false, Ordering::SeqCst);
-                    self.last_tick = Some(Instant::now());
-                    self.last_live_tick = Some(Instant::now());
+                    if !self.access_lost {
+                        self.last_tick = Some(Instant::now());
+                        self.last_live_tick = Some(Instant::now());
+                    }
                     if self.close_when_done {
                         self.close_when_done = false;
                         self.ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -981,14 +1056,23 @@ impl MainWindow {
     }
 
     // ------------------------------------------------------------------ apply
+    /// Re-reads every row, and leaves what was typed and not applied yet in its box.
     fn refresh_rows(&mut self) {
         if self.is_preview() {
             return;
         }
         self.row_results.clear();
         self.model.refresh_all();
-        self.settings = self.model.settings();
-        self.show_readback_texts();
+        let before = std::mem::replace(&mut self.settings, self.model.settings());
+        for id in self.rows.clone() {
+            let (Some(old), Some(fresh)) = (before.iter().find(|s| s.id == id), self.setting(&id)) else { continue };
+            let waiting = self.typed.contains(&id) && self.drafts.get(&id).is_some_and(|t| *t != old.current_text());
+            if !waiting {
+                let shown = self.core_display_text(fresh);
+                self.drafts.insert(id.clone(), shown);
+                self.typed.remove(&id);
+            }
+        }
         self.reset_labels();
     }
 
@@ -999,6 +1083,7 @@ impl MainWindow {
                 self.drafts.insert(id, shown);
             }
         }
+        self.typed.clear();
         self.pending_memory.clear();
         self.pending_shared.clear();
         self.shared_drafts.clear();
@@ -1069,7 +1154,14 @@ impl MainWindow {
     }
 
     fn apply_all(&mut self) {
-        if self.is_preview() || self.applying {
+        self.answers.clear();
+        self.continue_apply();
+    }
+
+    /// Applies the edited rows, or stops to ask about the first risky value nobody has answered for.
+    /// Nothing is written, logged or shown beside a row before every such question has its answer.
+    fn continue_apply(&mut self) {
+        if self.is_preview() || self.applying || self.access_lost {
             return;
         }
         self.settings = self.model.settings();
@@ -1079,81 +1171,15 @@ impl MainWindow {
             self.append_log(&format!("Apply refused: {}", memory_error.unwrap_or_default()));
             return;
         }
-
-        // Parsing and the confirmation dialog stay on the UI thread, where they belong.
-        let mut work: Vec<(String, f64)> = Vec::new();
-        let mut rejected = 0;
-        let mut linked_rails: HashSet<String> = HashSet::new();
-        let synced = self.synced();
-        for id in self.rows.clone() {
-            let Some(s) = self.setting(&id).cloned() else { continue };
-            if !s.available || s.read_only() {
-                continue;
-            }
-            if synced && let Some(rail) = MemoryVoltageLink::try_get_rail(&s) {
-                if !linked_rails.insert(rail) {
-                    continue;
-                }
-                let Some(group) = self.link.as_ref().and_then(|l| l.get_group(&self.settings, &s.id)) else { continue };
-                if !group.members.iter().any(|m| text::is_memory_target_edited(m, &self.draft_text(m))) {
-                    continue;
-                }
-                if !group.can_sync {
-                    rejected += 1; // Defensive: preflight must already have rejected this group.
-                    continue;
-                }
-                let mut linked_work = Vec::new();
-                let mut confirmed = true;
-                for member in &group.members {
-                    if !self.rows.contains(&member.id) {
-                        continue;
-                    }
-                    let target = self.draft_text(member).trim().to_string();
-                    if !text::is_memory_target_edited(member, &target) {
-                        continue;
-                    }
-                    // The complete group was validated before any work was queued.
-                    let Some(linked_value) = member.try_parse(&target) else {
-                        confirmed = false;
-                        rejected += 1;
-                        break;
-                    };
-                    if !self.confirm_dangerous(member, linked_value) {
-                        confirmed = false;
-                        break;
-                    }
-                    linked_work.push((member.id.clone(), linked_value));
-                }
-                if confirmed {
-                    work.extend(linked_work);
-                } else {
-                    for member in &group.members {
-                        self.set_row_status(&member.id, "group skipped", Tone::Muted);
-                    }
-                }
-                continue;
-            }
-            let t = self.draft_text(&s).trim().to_string();
-            if t.is_empty() {
-                continue;
-            }
-            if self.is_untouched_core_placeholder(&s, &t) {
-                continue;
-            }
-            if t.eq_ignore_ascii_case(&s.current_text()) && s.last_error.is_none() {
-                continue;
-            }
-            let Some(value) = s.try_parse(&t) else {
-                self.append_log(&format!("{}: '{t}' is not a number.", s.name));
-                rejected += 1;
-                self.set_row_status(&s.id, "invalid", Tone::Danger);
-                continue;
-            };
-            if value != 0.0 && !self.confirm_dangerous(&s, value) {
-                self.set_row_status(&s.id, "skipped", Tone::Muted);
-                continue;
-            }
-            work.push((s.id.clone(), value));
+        let ApplyPlan { work, rejected, notes, log } = match self.plan_apply() {
+            Ok(plan) => plan,
+            Err(question) => return self.ask(question),
+        };
+        for line in log {
+            self.append_log(&line);
+        }
+        for (id, status, tone) in notes {
+            self.set_row_status(&id, status, tone);
         }
 
         if work.is_empty() {
@@ -1165,9 +1191,8 @@ impl MainWindow {
             return;
         }
 
-        let pre_failed = rejected;
         self.run_on_hardware("Applying...", move |model, tx, log, ctx| {
-            let (mut applied, mut failed) = (0, pre_failed);
+            let (mut applied, mut failed) = (0, rejected);
             for (id, value) in work {
                 let ok = model.apply(&id, value);
                 let ignored = ok && (id == "core_v" || id == "core_off") && model.core_voltage_ignored();
@@ -1184,17 +1209,164 @@ impl MainWindow {
         });
     }
 
-    fn set_controls_enabled(&mut self, on: bool) {
-        self.controls_enabled = on;
-        self.apply_enabled = on;
-        self.reset_enabled = on;
+    /// Reads the boxes into the writes they ask for. The error is a question to put first.
+    fn plan_apply(&self) -> Result<ApplyPlan, Question> {
+        let mut plan = ApplyPlan::default();
+        let mut linked_rails: HashSet<String> = HashSet::new();
+        let synced = self.synced();
+        for s in self.rows.iter().filter_map(|id| self.setting(id)) {
+            if !s.available || s.read_only() {
+                continue;
+            }
+            let retyped = |s: &Setting| self.typed.contains(&s.id);
+            if synced && let Some(rail) = MemoryVoltageLink::try_get_rail(s) {
+                if !linked_rails.insert(rail) {
+                    continue;
+                }
+                let Some(group) = self.link.as_ref().and_then(|l| l.get_group(&self.settings, &s.id)) else { continue };
+                if !group.members.iter().any(|m| is_edited(m, &self.draft_text(m), retyped(m))) {
+                    continue;
+                }
+                if !group.can_sync {
+                    plan.rejected += 1; // Defensive: preflight must already have rejected this group.
+                    continue;
+                }
+                let mut linked_work = Vec::new();
+                let mut confirmed = true;
+                for member in &group.members {
+                    if !self.rows.contains(&member.id) {
+                        continue;
+                    }
+                    let target = self.draft_text(member).trim().to_string();
+                    if !is_edited(member, &target, retyped(member)) {
+                        continue;
+                    }
+                    // The complete group was validated before any work was queued.
+                    let Some(linked_value) = member.try_parse(&target) else {
+                        confirmed = false;
+                        plan.rejected += 1;
+                        break;
+                    };
+                    if !self.approved(member, linked_value)? {
+                        confirmed = false;
+                        break;
+                    }
+                    linked_work.push((member.id.clone(), linked_value));
+                }
+                if confirmed {
+                    plan.work.extend(linked_work);
+                } else {
+                    plan.notes.extend(group.members.iter().map(|m| (m.id.clone(), "group skipped", Tone::Muted)));
+                }
+                continue;
+            }
+            let t = self.draft_text(s).trim().to_string();
+            if t.is_empty() || self.is_untouched_core_placeholder(s, &t) {
+                continue;
+            }
+            if text::is_unchanged(s, &t, retyped(s)) {
+                continue;
+            }
+            let Some(value) = s.try_parse(&t) else {
+                plan.log.push(format!("{}: '{t}' is not a number.", s.name));
+                plan.rejected += 1;
+                plan.notes.push((s.id.clone(), "invalid", Tone::Danger));
+                continue;
+            };
+            if value != 0.0 && !self.approved(s, value)? {
+                plan.notes.push((s.id.clone(), "skipped", Tone::Muted));
+                continue;
+            }
+            plan.work.push((s.id.clone(), value));
+        }
+        Ok(plan)
     }
 
-    fn confirm_dangerous(&self, s: &Setting, value: f64) -> bool {
+    fn set_controls_enabled(&mut self, on: bool) {
+        self.controls_enabled = on;
+        self.apply_enabled = on && !self.access_lost;
+        self.reset_enabled = on && !self.access_lost;
+    }
+
+    /// Whether `value` may go to this row: it is in the usual range, or was answered for.
+    fn approved(&self, s: &Setting, value: f64) -> Result<bool, Question> {
         if !text::is_risky(&s.id, value) {
-            return true;
+            return Ok(true);
         }
-        win::confirm(&text::danger_prompt(s, value), APP_NAME, Prompt::Warning)
+        match self.answers.iter().find(|(id, v, _)| *id == s.id && *v == value) {
+            Some((_, _, yes)) => Ok(*yes),
+            None => Err(Question {
+                text: text::danger_prompt(s, value),
+                kind: Prompt::Warning,
+                about: About::Risky { id: s.id.clone(), value },
+            }),
+        }
+    }
+
+    /// Puts a question to the user. Windows has a message box, which answers before this returns.
+    /// Elsewhere it is drawn over the window and answered on a later frame: waiting for it here
+    /// would stop the window, and the desktop then offers to end the program.
+    fn ask(&mut self, question: Question) {
+        #[cfg(windows)]
+        {
+            let yes = win::confirm(&question.text, APP_NAME, question.kind);
+            self.answer(question, yes);
+        }
+        #[cfg(not(windows))]
+        {
+            self.question = Some(question);
+        }
+    }
+
+    fn answer(&mut self, question: Question, yes: bool) {
+        match question.about {
+            About::Reset if yes => self.run_restore(),
+            About::Reset => {}
+            About::Risky { id, value } => {
+                self.answers.push((id, value, yes));
+                self.continue_apply();
+            }
+        }
+    }
+
+    /// The question over the window, if there is one. The default button has the focus, Enter and
+    /// Space press the focused one, and Escape is No, as in a message box.
+    fn question_ui(&mut self, ctx: &egui::Context) {
+        let Some(question) = &self.question else { return };
+        let width = (ctx.content_rect().width() - 80.0).clamp(200.0, 380.0);
+        let frame = egui::Frame::new()
+            .fill(theme::bg())
+            .stroke(Stroke::new(1.0, theme::border()))
+            .corner_radius(theme::radius(8))
+            .inner_margin(Margin::same(16));
+        let mut answer = None;
+        egui::Modal::new(Id::unique("question")).frame(frame).show(ctx, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            ui.set_width(width);
+            theme::wrapped_label(ui, &question.text, theme::base(), theme::text(), width, Margin::ZERO);
+            ui.add_space(16.0);
+            let (row, _) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
+            let no_rect = Rect::from_min_size(pos2(row.max.x - 90.0, row.min.y), vec2(90.0, 30.0));
+            let yes_rect = no_rect.translate(vec2(-98.0, 0.0));
+            let yes = theme::answer_button(ui, yes_rect, "Yes");
+            let no = theme::answer_button(ui, no_rect, "No");
+            // Not while the key that brought the question up is still held: its repeats would answer.
+            let held = ui.input(|i| i.key_down(egui::Key::Enter) || i.key_down(egui::Key::Space));
+            if !yes.has_focus() && !no.has_focus() && !held {
+                if question.kind == Prompt::Warning { no.request_focus() } else { yes.request_focus() }
+            }
+            if yes.clicked() {
+                answer = Some(true);
+            } else if no.clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                answer = Some(false);
+            }
+        });
+        if let Some(yes) = answer
+            && let Some(question) = self.question.take()
+        {
+            self.answer(question, yes);
+            ctx.request_repaint();
+        }
     }
 
     fn set_row_status(&mut self, id: &str, status: impl Into<String>, tone: Tone) {
@@ -1211,9 +1383,10 @@ impl MainWindow {
         if self.is_preview() || self.applying {
             return;
         }
-        if !win::confirm(text::RESET_PROMPT, APP_NAME, Prompt::Question) {
-            return;
-        }
+        self.ask(Question { text: text::RESET_PROMPT.into(), kind: Prompt::Question, about: About::Reset });
+    }
+
+    fn run_restore(&mut self) {
         // On a worker for the same reason as Apply: putting the base clock and VDD2 back walks
         // them a step at a time, measuring each, which is seconds of work.
         self.run_on_hardware("Restoring...", |model, tx, log, ctx| {
@@ -1289,8 +1462,9 @@ impl MainWindow {
             }
             Ok(updates) => {
                 for (id, t) in updates {
-                    self.drafts.insert(id.clone(), t);
                     self.pending_memory.remove(&id);
+                    self.typed.insert(id.clone());
+                    self.drafts.insert(id, t);
                 }
                 self.shared_drafts.remove(rail);
                 self.pending_shared.remove(rail);
@@ -1314,6 +1488,7 @@ impl MainWindow {
             Ok(updates) => {
                 for (id, t) in updates {
                     if self.rows.contains(&id) {
+                        self.typed.insert(id.clone());
                         self.drafts.insert(id.clone(), t);
                     }
                     self.pending_memory.remove(&id);
@@ -1342,7 +1517,7 @@ impl MainWindow {
             }
         }
         let targets = self.draft_targets();
-        self.link.as_ref().unwrap().validate_for_apply(&self.settings, &targets)
+        self.link.as_ref().unwrap().validate_for_apply(&self.settings, &targets, &self.typed)
     }
 
     // ------------------------------------------------------------------ dialogs
@@ -1408,7 +1583,14 @@ impl MainWindow {
         }
         theme::apply_prefs(ctx, &self.prefs, dark);
         if (ctx.zoom_factor() - self.prefs.ui_scale).abs() > 0.001 {
+            // The window keeps its size in pixels, which would cut a larger layout off. Dragging the
+            // slider makes many of these changes: the size to keep is the one before the first.
+            let size = match self.rescaled {
+                Some((_, at, size)) if at.elapsed() < Duration::from_secs(1) => Some(size),
+                _ => window_size(ctx),
+            };
             ctx.set_zoom_factor(self.prefs.ui_scale);
+            self.rescaled = size.map(|size| (Some(ctx.cumulative_pass_nr()), Instant::now(), size));
         }
         if self.applied_on_top != self.prefs.always_on_top {
             self.applied_on_top = self.prefs.always_on_top;
@@ -1575,31 +1757,56 @@ impl MainWindow {
         }
     }
 
-    fn fit_to_content(&mut self, content_height: f32, viewport_height: f32) {
-        let (inner, outer, monitor, ppp) = self.ctx.input(|i| {
-            (i.viewport().inner_rect, i.viewport().outer_rect, i.viewport().monitor_size, i.pixels_per_point())
-        });
-        let Some(inner) = inner else { return };
-        let needed = inner.height() - viewport_height + content_height + 2.0;
-        // `Screen.FromControl(this).WorkingArea`: the work area (taskbar excluded) of the monitor
-        // the window is on, in points. Falls back to the whole primary monitor if Win32 says no.
-        let work = outer
+    /// The work area (taskbar excluded) of the monitor the window is on, in points, as
+    /// `Screen.FromControl(this).WorkingArea`; the whole monitor where only its size is known.
+    fn work_area(&self) -> Option<Rect> {
+        let (outer, monitor, ppp) =
+            self.ctx.input(|i| (i.viewport().outer_rect, i.viewport().monitor_size, i.pixels_per_point()));
+        outer
             .and_then(|o| win::work_area_at((o.center().x * ppp) as i32, (o.center().y * ppp) as i32))
             .map(|(l, t, r, b)| Rect::from_min_max(pos2(l as f32 / ppp, t as f32 / ppp), pos2(r as f32 / ppp, b as f32 / ppp)))
-            .or_else(|| monitor.map(|m| Rect::from_min_size(pos2(0.0, 0.0), m)));
-        let mut height = needed;
+            .or_else(|| monitor.map(|m| Rect::from_min_size(pos2(0.0, 0.0), m)))
+    }
+
+    fn fit_to_content(&mut self, content_height: f32, viewport_height: f32) {
+        let Some(size) = window_size(&self.ctx) else { return };
+        self.resize_window(vec2(size.x, size.y - viewport_height + content_height + 2.0));
+    }
+
+    /// Sizes the window, in points, no taller than its monitor leaves room for, and moves it up if it
+    /// would then hang over the bottom edge.
+    fn resize_window(&self, size: Vec2) {
+        let work = self.work_area();
+        let mut height = size.y;
         if let Some(w) = work {
             height = height.min(w.height() - 40.0);
         }
         let height = height.max(400.0).round();
-        self.ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(inner.width(), height)));
-        if let (Some(outer), Some(w)) = (outer, work) {
+        self.ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(size.x, height)));
+        let (inner, outer) = self.ctx.input(|i| (i.viewport().inner_rect, i.viewport().outer_rect));
+        if let (Some(inner), Some(outer), Some(w)) = (inner, outer, work) {
             // Outer height after the resize: the frame around the inner area stays the same.
             let outer_height = height + (outer.height() - inner.height()).max(0.0);
             if outer.min.y + outer_height > w.max.y {
                 let top = (w.max.y - outer_height - 10.0).max(w.min.y);
                 self.ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(outer.min.x, top)));
             }
+        }
+    }
+
+    /// Gives the window its size back in points after a scale change, once egui works in the new
+    /// scale: it takes that up on the next pass, and would convert a size sent before then with the
+    /// old one.
+    fn finish_rescale(&mut self, ctx: &egui::Context) {
+        let Some((Some(pass), at, size)) = self.rescaled else { return };
+        if pass == ctx.cumulative_pass_nr() {
+            ctx.request_repaint();
+            return;
+        }
+        self.rescaled = Some((None, at, size));
+        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(super::MIN_SIZE));
+        if ctx.input(|i| i.viewport().maximized) != Some(true) {
+            self.resize_window(size);
         }
     }
 
@@ -1647,7 +1854,7 @@ impl MainWindow {
         let x2 = (width * 2.0 / 3.0).floor();
         let temp_text = format!("CPU Temp: {}", text::format_cpu_temp(self.live_temp_c));
         let power_text = format!("CPU Power: {}", text::format_cpu_power(self.live_power_w));
-        let vcore_text = format!("Vcore: {}", text::format_cpu_vcore(self.live_vcore_v));
+        let vcore_text = text::cpu_vcore_line(self.live_vcore_v, self.live_vcore_is_vid);
 
         let temp_galley = theme::key_value_galley(ui, &temp_text, theme::base(), theme::text(), theme::accent(), (x1 - 12.0).max(40.0));
         let power_galley = theme::key_value_galley(
@@ -1756,6 +1963,7 @@ impl MainWindow {
         let changed = shown != before;
         if changed {
             self.drafts.insert(id.to_string(), shown);
+            self.typed.insert(id.to_string());
         }
         if response.has_focus() {
             self.focused_now = Some(BoxKey::Row(id.to_string()));
@@ -2021,6 +2229,12 @@ impl MainWindow {
     }
 }
 
+/// The size of the window's own area in points. Wayland tells a program that and nothing about where
+/// the window is, so there is no rectangle for it there.
+fn window_size(ctx: &egui::Context) -> Option<Vec2> {
+    ctx.input(|i| i.viewport().inner_rect.or(i.raw.screen_rect)).map(|r| r.size())
+}
+
 struct SharedProjection {
     text: String,
     enabled: bool,
@@ -2091,7 +2305,7 @@ impl eframe::App for MainWindow {
             self.minimized = now_minimized;
             if now_minimized {
                 win::trim_working_set();
-            } else if self.phase == Phase::Ready {
+            } else if self.phase == Phase::Ready && !self.access_lost {
                 self.last_live_tick = Some(Instant::now());
                 self.last_tick = Some(Instant::now());
                 self.live_tick();
@@ -2107,6 +2321,7 @@ impl eframe::App for MainWindow {
             win::trim_working_set();
         }
 
+        self.finish_rescale(&ctx);
         self.remember_position(&ctx);
         let live_refresh = Duration::from_millis(self.prefs.refresh_ms as u64);
         let mut next_wake: Option<Duration> = None;
@@ -2164,7 +2379,7 @@ impl eframe::App for MainWindow {
         }
 
         let dialog_open = self.per_core.is_some() || self.curve.is_some();
-        if !self.is_preview() && !dialog_open && self.phase == Phase::Ready {
+        if !self.is_preview() && !dialog_open && self.question.is_none() && self.phase == Phase::Ready {
             let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
             let focus = ctx.memory(|m| m.focused());
             if enter && focus.is_none_or(|f| self.box_ids.contains(&f)) {
@@ -2179,6 +2394,7 @@ impl eframe::App for MainWindow {
         self.log_window.show(&ctx, &self.log, &self.icon);
         self.dialogs(&ctx);
         self.block_main_input(&ctx);
+        self.question_ui(&ctx);
         let children_mask = (u8::from(self.settings_window.open))
             | (u8::from(self.log_window.open) << 1)
             | (u8::from(self.per_core.is_some()) << 2)

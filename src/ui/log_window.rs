@@ -82,7 +82,8 @@ impl LogWindow {
         let content = self.cached_text.as_str();
         let close = ctx.show_viewport_immediate(ViewportId::from_hash_of(VIEWPORT), builder, |ui, _class| {
             theme_sent.sync(ui.ctx());
-            if let Some(r) = ui.input(|i| i.viewport().inner_rect) {
+            // Wayland tells a program its size but not where it is, so there is no inner rectangle.
+            if let Some(r) = ui.input(|i| i.viewport().inner_rect.or(i.raw.screen_rect)) {
                 *size = Some(r.size());
             }
             let rect = ui.max_rect();
@@ -105,7 +106,8 @@ impl LogWindow {
                 });
             });
             if theme::button_at(ui, copy_rect, "Copy", false, true, theme::base()).clicked() {
-                ui.ctx().copy_text(content.replace('\n', "\r\n"));
+                // Only Windows wants the carriage returns; elsewhere they paste as stray characters.
+                ui.ctx().copy_text(if cfg!(windows) { content.replace('\n', "\r\n") } else { content.to_string() });
             }
             ui.input(|i| i.viewport().close_requested())
         });

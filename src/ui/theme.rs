@@ -536,6 +536,13 @@ pub fn button_at(ui: &mut Ui, rect: Rect, label: &str, primary: bool, enabled: b
     if enabled { response.on_hover_cursor(CursorIcon::PointingHand) } else { response }
 }
 
+/// A button of a question drawn over the window: the one with the keyboard focus is filled in.
+pub fn answer_button(ui: &mut Ui, rect: Rect, label: &str) -> Response {
+    let response = ui.interact(rect, ui.scope_id().with(("answer", label)), Sense::click());
+    paint_button(ui, rect, &response, label, response.has_focus(), true, bold());
+    response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
 fn paint_button(ui: &Ui, rect: Rect, response: &Response, label: &str, primary: bool, enabled: bool, font: FontId) {
     let hovered = enabled && response.hovered();
     let pressed = enabled && response.is_pointer_button_down_on();
