@@ -149,7 +149,7 @@ impl PerCoreDialog {
         ctx.show_viewport_immediate(ViewportId::from_hash_of(VIEWPORT), builder, |ui, _class| {
             self.theme_sent.sync(ui.ctx());
             let open = self.contents(ui);
-            open && !ui.input(|i| i.viewport().close_requested())
+            open && !ui.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape))
         })
     }
 

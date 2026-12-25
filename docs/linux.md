@@ -21,16 +21,18 @@ Install with `packaging/linux/install.sh` (the binary as `~/.local/bin/rochcpu`,
 | RDMSR / WRMSR | `/dev/cpu/N/msr` (the `msr` module, loaded on demand) |
 | I/O ports | `in`/`out` after `iopl(3)` |
 | PCI configuration | `/sys/bus/pci/devices/*/config`, never CF8/CFC, which the kernel uses itself |
-| PCH / FCH SMBus registers | the kernel's adapter through `/dev/i2c-N` (`i2c-dev`, loaded on demand), so its lock serialises Roch CPU with `spd5118` and other kernel users |
+| PCH / FCH SMBus registers | the kernel's adapter through `/dev/i2c-N` (`i2c-dev`, loaded on demand), so its lock serialises Roch CPU with `spd5118` and other kernel users. On an AMD board whose firmware claims the SMBus ports, `i2c_piix4` refuses the controller; with no kernel adapter there, the helper drives it itself, holding the controller's own semaphore against the firmware |
+| PawnIO's `RyzenSMU` module, for the SMU power table | the helper maps the table read-only from `/dev/mem`; most kernels need `iomem=relaxed` for that, [see below](#ryzen-the-limits-in-force) |
 | `GetSystemFirmwareTable` | `/sys/firmware/acpi/tables`, `/sys/firmware/dmi/tables`, and `/sys/class/dmi/id` for the board name |
-| `Global\Access_*` mutexes | `flock` on `.rochviewer-Global_Access_*.lock` in `/run/user/<uid>`, the files Roch Viewer and Roch Monitor take |
+| `Global\Access_*` mutexes, the SMBus one held over a whole PMIC measurement so another tool cannot switch the converter to its own rail in between | `flock` on `.rochviewer-Global_Access_*.lock` in `/run/user/<uid>`, the files Roch Viewer and Roch Monitor take |
 
 The helper refuses everything Roch CPU has no use for, however it is asked:
 
 - **MSR writes** only to 0x8B (microcode signature), 0x150 (OC mailbox), 0x1AD (P-core turbo), 0x610 (power limits), 0x620 (ring), 0x650 (E-core turbo) and 0x38D/0x38F (the fixed counter the BCLK measurement borrows and restores).
 - **Ports** only bytes at the Super I/O configuration pairs (where a write can only select a logical device) and at the hardware monitor's page/index/data registers, in the window the helper reads from the Super I/O itself at start-up, and a dword read of the ACPI PM timer; never 0xCF8-0xCFF (0xCF9 resets the machine), the ACPI and power-management blocks the FADT points at (sleep, reset, the OC watchdog), AMD's FCH ports, or an SMBus controller's ports (which would get round the SMBus rule below). One helper runs at a time.
 - **PCI writes** only to the AMD SMN index/data pair on the host bridge.
-- **SMBus** only to DDR5 SPD hubs, PMICs and DIMM thermal sensors, and writes only to PMICs.
+- **SMBus** only to DDR5 SPD hubs, PMICs and DIMM thermal sensors, and writes only to PMICs. The same rule covers the AMD controller the helper drives itself, which it does only while the kernel has no adapter for it.
+- **Memory** only for the SMU's power table: read-only, at most 8 KB at a time, and only in ranges the kernel lists as set aside by the firmware. Never System RAM, and never 0xE0000000-0xFFFFFFFF, where devices' registers are.
 - **Files** only under the firmware table directories.
 
 ## What is different from Windows
@@ -38,8 +40,12 @@ The helper refuses everything Roch CPU has no use for, however it is asked:
 - **Kernel lockdown** (`/sys/kernel/security/lockdown` not `[none]`, usually from Secure Boot) refuses MSR and port access to every program; the helper says so and the rows stay unavailable. `msr.allow_writes=off` refuses MSR writes the same way.
 - The kernel logs a warning the first time a program writes an MSR it does not know, and marks itself tainted. That is expected; it is the same write a Windows tool makes.
 - A Super I/O already driven by a kernel hwmon driver (`it87`, `nct6775`) is left alone: its bank register cannot be shared safely.
-- Not available on Linux: ASUS board control (it uses ASUS's Windows service), the AMD SMU power-table read-back (PawnIO), and the Hyper-V restricted-MSR log.
+- Not available on Linux: ASUS board control (it uses ASUS's Windows service) and the Hyper-V restricted-MSR log.
 - Reports from the diagnostic switches go to the current directory.
+
+## Ryzen: the limits in force
+
+No SMU message reports PPT, TDC and EDC as they stand, so they are read from the power table the SMU keeps in memory the firmware set aside. A kernel built with `CONFIG_IO_STRICT_DEVMEM`, as Arch's and most others are, lets nobody map that memory, root included. Then those rows start as *Auto* and show what you last wrote, as on Windows without PawnIO; setting them works either way. `iomem=relaxed` on the kernel command line, followed by a reboot, lets Roch CPU read the table. It is a trade: with it, a program running as root can map memory that a driver has claimed.
 
 ## Arrow Lake (LGA1851)
 

@@ -99,7 +99,7 @@ Ivan Rusanov's **[ZenStates-Core](https://github.com/irusanov/ZenStates-Core)**,
 behind ZenStates and SMUDebugTool; without his years of SMU work none of this would exist.
 Nothing was copied — see [the notices](../THIRD-PARTY-NOTICES.md).
 
-**PPT / TDC / EDC read-back needs [PawnIO](https://pawnio.eu).** No SMU message reports the limit
+**PPT / TDC / EDC read-back needs [PawnIO](https://pawnio.eu) on Windows** (on Linux, [a boot option](linux.md#ryzen-the-limits-in-force)). No SMU message reports the limit
 in force; every tool that shows it reads the power table the SMU publishes in DRAM, which needs a
 driver that can map arbitrary physical memory. The bundled WinRing0 cannot. With PawnIO installed
 Roch CPU loads the signed `RyzenSMU` module and shows the real numbers; without it those rows
@@ -183,9 +183,9 @@ produces `target\release\roch-cpu.exe`; `build.cmd` renames it and copies its su
   snapshot; ordinary refreshes do not switch pages.
 * **0** restores what the row held when Roch CPU *started* - so if you raise a value, close the
   window and reopen it, that becomes the new starting point. Reboot to get back to BIOS values. A
-  voltage override goes back to *Auto*; MSI CPU Core Voltage disables override rather than
-  restoring a captured override target. On AMD, PPT / TDC / EDC cannot be read at start-up, so 0
-  writes the CPU's stock limit.
+  voltage goes back to the target and mode it started with, which is *Auto* where there was no
+  target. On AMD, 0 in PPT / TDC / EDC writes the CPU's stock limit, whatever was in force at
+  start-up.
   Use **Split DIMMs** to restore individual DIMM startup values, which may differ.
 * Read-only rows refresh automatically. **Reset to Default** applies the existing default action
   only to changed available writable settings and clears unsaved drafts. Depending on the control,

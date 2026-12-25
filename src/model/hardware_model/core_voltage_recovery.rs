@@ -148,12 +148,20 @@ pub(super) fn write_msi_core_override(regulator: &MsiCoreVoltage, mailbox: &OcMa
     )
 }
 
-pub(super) fn clear_msi_core_override(regulator: &MsiCoreVoltage, mailbox: &OcMailbox) -> Result<()> {
+/// Ends the override on both, and puts back the adaptive target the CPU started with, if it had one.
+pub(super) fn clear_msi_core_override(
+    regulator: &MsiCoreVoltage,
+    mailbox: &OcMailbox,
+    start: Option<&VfDomainSettings>,
+) -> Result<()> {
     core_voltage_pair_transaction::execute(
         regulator,
         || mailbox.read_domain(OcMailbox::DOMAIN_CORE),
         || regulator.disable_override(),
-        || mailbox.set_override(OcMailbox::DOMAIN_CORE, 0.0),
+        || match start.filter(|start| !start.override_mode) {
+            Some(start) => mailbox.restore_target(OcMailbox::DOMAIN_CORE, start),
+            None => mailbox.set_override(OcMailbox::DOMAIN_CORE, 0.0),
+        },
         || {
             if mailbox.read_domain(OcMailbox::DOMAIN_CORE)?.override_mode {
                 bail!("Intel mailbox remained in override mode");

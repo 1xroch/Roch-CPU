@@ -296,6 +296,11 @@ impl Ddr5Dimm {
             return (None, Some("No PMIC is available.".to_string()), None);
         }
         let pmic = self.pmic_address();
+        // From the selection to its restore: Roch Viewer selecting its own input in between would make
+        // this sample that rail instead.
+        let Some(_bus) = self.bus.exclusive() else {
+            return (None, Some("Another tool is using the memory modules' bus.".to_string()), None);
+        };
         let Some(saved) = self.bus.read_byte(pmic, Self::R_ADC_ENABLE) else {
             return (None, Some("PMIC ADC configuration could not be read.".to_string()), None);
         };
@@ -797,6 +802,8 @@ mod tests {
         vddq_extension: bool,
         /// Registers whose reads fail.
         unreadable: Vec<u8>,
+        /// Another tool keeps the bus.
+        busy: bool,
     }
 
     struct FakeBus(Mutex<FakeBusState>);
@@ -810,6 +817,7 @@ mod tests {
                 next_failure: Failure::None,
                 vddq_extension: false,
                 unreadable: Vec::new(),
+                busy: false,
             })))
         }
         fn with_failure(failure: Failure) -> Arc<FakeBus> {
@@ -889,6 +897,9 @@ mod tests {
         }
         fn read_word(&self, _address: u8, _command: u8) -> Option<u16> {
             panic!("Unexpected simulated word read");
+        }
+        fn exclusive(&self) -> Option<super::super::BusHold<'_>> {
+            (!lock(&self.0).busy).then(super::super::BusHold::nothing)
         }
         fn as_any(&self) -> &dyn Any {
             self
@@ -1012,6 +1023,18 @@ mod tests {
     }
 
     const VDD_ADC: Option<f64> = Some(93.0 * ADC_RAIL_VOLTS_PER_LSB);
+
+    /// Selecting an input while another tool samples its own would swap the two tools' readings.
+    #[test]
+    fn a_bus_another_tool_keeps_is_not_sampled() {
+        let bus = FakeBus::new();
+        let dimm = dimm_on(&bus);
+        lock(&bus.0).busy = true;
+        assert_eq!(dimm.read_adc_volts(Ddr5Dimm::ADC_SWA), None);
+        assert!(bus.trace().is_empty(), "{:?}", bus.trace());
+        lock(&bus.0).busy = false;
+        assert_eq!(dimm.read_adc_volts(Ddr5Dimm::ADC_SWA), VDD_ADC);
+    }
 
     #[test]
     fn legacy_adc_trace_return_preserved_none() {

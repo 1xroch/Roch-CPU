@@ -51,6 +51,8 @@ pub struct SettingsWindow {
     font_filter: String,
     editing_dark: Option<bool>,
     hex: BTreeMap<String, String>,
+    /// The scale picked while its slider is still held.
+    scale: Option<f32>,
     confirm_reset: bool,
     theme_sent: theme::TitleTheme,
 }
@@ -65,6 +67,7 @@ impl Default for SettingsWindow {
             font_filter: String::new(),
             editing_dark: None,
             hex: BTreeMap::new(),
+            scale: None,
             confirm_reset: false,
             theme_sent: theme::TitleTheme::default(),
         }
@@ -109,7 +112,10 @@ impl SettingsWindow {
         let mut close_now = false;
         ctx.show_viewport_immediate(ViewportId::from_hash_of(VIEWPORT), builder, |ui, _class| {
             self.theme_sent.sync(ui.ctx());
-            if ui.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
+            // Escape first closes a colour picker left open, which looks after itself.
+            let escape =
+                ui.input(|i| i.key_pressed(egui::Key::Escape)) && !egui::Popup::is_any_open(ui.ctx());
+            if escape || ui.input(|i| i.viewport().close_requested()) {
                 close_now = true;
             }
             settings_style(ui);
@@ -381,17 +387,22 @@ impl SettingsWindow {
 
     fn layout(&mut self, ui: &mut Ui, prefs: &mut Prefs) {
         section(ui, "Scale");
-        let mut percent = (prefs.ui_scale * 100.0).round();
-        if ui
-            .add(
-                egui::Slider::new(&mut percent, SCALE_RANGE.0 * 100.0..=SCALE_RANGE.1 * 100.0)
-                    .step_by(5.0)
-                    .fixed_decimals(0)
-                    .suffix("%"),
-            )
-            .changed()
-        {
-            prefs.ui_scale = percent / 100.0;
+        let mut percent = (self.scale.unwrap_or(prefs.ui_scale) * 100.0).round();
+        let slider = ui.add(
+            egui::Slider::new(&mut percent, SCALE_RANGE.0 * 100.0..=SCALE_RANGE.1 * 100.0)
+                .step_by(5.0)
+                .fixed_decimals(0)
+                .suffix("%"),
+        );
+        if slider.changed() {
+            self.scale = Some(percent / 100.0);
+        }
+        // Taken up when the slider is let go: scaling the window mid-drag moves the slider
+        // under the pointer.
+        if !slider.dragged() {
+            if let Some(scale) = self.scale.take() {
+                prefs.ui_scale = scale;
+            }
         }
         hint(ui, "Everything at once: text, buttons, spacing and the main window.");
 
@@ -475,7 +486,8 @@ fn hex_key(dark: bool, role: &str) -> String {
 fn section(ui: &mut Ui, title: &str) {
     ui.add_space(8.0);
     ui.label(RichText::new(title).strong().color(theme::text()));
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), egui::Sense::hover());
+    // A pixel short: rounded up at a scale like 110 %, the full width asks for a sideways scroll bar.
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width() - 1.0, 1.0), egui::Sense::hover());
     ui.painter().rect_filled(rect, 0.0, theme::border());
     ui.add_space(4.0);
 }

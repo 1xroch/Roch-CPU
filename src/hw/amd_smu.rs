@@ -121,6 +121,8 @@ pub struct SmuMessageSet {
     pub rsmu_set_boost_limit_all: u32,
     pub rsmu_get_dram_base: u32,
     pub rsmu_get_table_version: u32,
+    /// Has the SMU write its power table to the address `rsmu_get_dram_base` gives.
+    pub rsmu_transfer_table: u32,
     pub rsmu_get_sustained_power: u32,
     pub mp1_set_ppt: u32,
     pub mp1_set_tdc: u32,
@@ -171,6 +173,7 @@ const BASE: SmuMessageSet = SmuMessageSet {
     rsmu_set_boost_limit_all: 0,
     rsmu_get_dram_base: 0,
     rsmu_get_table_version: 0,
+    rsmu_transfer_table: 0,
     rsmu_get_sustained_power: 0,
     mp1_set_ppt: 0,
     mp1_set_tdc: 0,
@@ -253,6 +256,7 @@ impl SmuMessageSet {
         rsmu_get_boost_limit: 0x6E,
         rsmu_get_dram_base: 0x6,
         rsmu_get_table_version: 0x8,
+        rsmu_transfer_table: 0x5,
         mp1_set_ppt: 0x3C,
         mp1_set_tdc: 0x3A,
         mp1_set_edc: 0x3B,
@@ -283,6 +287,7 @@ impl SmuMessageSet {
         rsmu_get_co_margin: 0x7C,
         rsmu_get_dram_base: 0x6,
         rsmu_get_table_version: 0x8,
+        rsmu_transfer_table: 0x5,
         mp1_set_ppt: 0x3D,
         mp1_set_tdc: 0x3B,
         mp1_set_edc: 0x3C,
@@ -325,6 +330,7 @@ impl SmuMessageSet {
             rsmu_get_stock_edc: 0xDC,
             rsmu_get_dram_base: 0x4,
             rsmu_get_table_version: 0x5,
+            rsmu_transfer_table: 0x3,
             mp1_set_ppt: 0x3E,
             mp1_set_tdc: 0x3C,
             mp1_set_edc: 0x3D,
@@ -561,6 +567,8 @@ struct State {
     layout: Option<PmTableLayout>,
     table: Option<Vec<f32>>,
     pawn: Option<Arc<PawnIo>>,
+    /// The driver itself reads the table (Linux), rather than PawnIO.
+    through_driver: bool,
     untrusted: HashSet<String>,
     last_table_error: Option<String>,
 }
@@ -581,6 +589,9 @@ const SMN_INDEX: u16 = 0x60; // D0F0 index/data pair
 const SMN_DATA: u16 = 0x64;
 const MAILBOX_ARGS: usize = 6;
 const MAILBOX_TIMEOUT_ITERATIONS: usize = 8192;
+/// How often a table transfer the SMU refuses for the moment is asked for, at least 8 ms apart
+/// (`native::sleep_ms`'s floor).
+const TRANSFER_ATTEMPTS: u32 = 25;
 
 /// `Args(params uint[] a)`: up to six arguments, the rest zero.
 fn args(a: &[u32]) -> [u32; MAILBOX_ARGS] {
@@ -667,9 +678,10 @@ impl AmdSmu {
     pub fn table(&self) -> Option<Vec<f32>> {
         lock(&self.state).table.clone()
     }
-    /// True once PawnIO holds the RyzenSMU module; without it the table cannot be read.
+    /// True once something can read the table: PawnIO with the RyzenSMU module, or the driver itself.
     pub fn table_readable(&self) -> bool {
-        lock(&self.state).pawn.is_some()
+        let s = lock(&self.state);
+        s.pawn.is_some() || s.through_driver
     }
     pub fn last_table_error(&self) -> Option<String> {
         lock(&self.state).last_table_error.clone()
@@ -727,6 +739,11 @@ impl AmdSmu {
         }
         let _io = lock(&self.io);
         let Some(_pci) = self.acquire() else { return SmuStatus::MutexTimeout };
+        self.send_no_lock(mb, message, args)
+    }
+
+    /// [`send`](Self::send) for a caller that holds `io` and the PCI mutex.
+    fn send_no_lock(&self, mb: &SmuMailbox, message: u32, args: &mut [u32; MAILBOX_ARGS]) -> SmuStatus {
         if !self.wait_ready(mb) {
             return SmuStatus::MailboxBusy;
         }
@@ -1147,7 +1164,7 @@ impl AmdSmu {
     /// `Ok(status)` when attached, `Err(status)` with the reason when not.
     pub fn try_attach_pawn_io(&self, module_path: &Path) -> std::result::Result<String, String> {
         if cfg!(not(windows)) {
-            return Err("The SMU power table has no Linux reader yet, so PPT/TDC/EDC have no read-back".into());
+            return self.attach_driver_reader();
         }
         if !PawnIo::is_installed() {
             return Err("PawnIO is not installed (https://pawnio.eu), so the SMU power table cannot be read and PPT/TDC/EDC have no read-back".into());
@@ -1197,12 +1214,91 @@ impl AmdSmu {
         ))
     }
 
-    /// Has the module refresh the table (TransferTableToDram) and reads it; one page per call.
+    /// Linux: the driver maps the table read-only, and the SMU is asked to fill it through the same
+    /// mailbox as everything else. `Ok(status)` when a first read worked, `Err(status)` with the reason
+    /// when not.
+    fn attach_driver_reader(&self) -> std::result::Result<String, String> {
+        let (address, size) = {
+            let s = lock(&self.state);
+            (s.table_address, s.table_size)
+        };
+        if self.messages.rsmu_transfer_table == 0 {
+            return Err(format!(
+                "no known way to have a {} SMU fill its power table, so PPT/TDC/EDC have no read-back",
+                self.messages.family
+            ));
+        }
+        if address == 0 || size <= 0 {
+            return Err("the power table was not located, so PPT/TDC/EDC have no read-back".into());
+        }
+        match self.drv.read_power_table(address, size as u32) {
+            Ok(_) => {
+                lock(&self.state).through_driver = true;
+                Ok("read from the memory the SMU keeps it in".into())
+            }
+            Err(e) => {
+                lock(&self.state).last_table_error = Some(e.to_string());
+                Err(format!("{e}. Until then PPT/TDC/EDC have no read-back"))
+            }
+        }
+    }
+
+    /// Has the SMU fill the table and reads it through the driver, under one hold of the PCI mutex: the
+    /// table is one buffer, and another tool asking for it in between would be writing it while it is read.
+    ///
+    /// For a few milliseconds after a limit is written, or after another transfer, the SMU refuses this one
+    /// (up to 6 ms on a 9850X3D), so a refusal is asked again before it counts.
+    fn refresh_through_driver(&self, address: u64, size: i32) -> std::result::Result<Vec<f32>, String> {
+        let mut attempt = 1;
+        loop {
+            let status = {
+                let _io = lock(&self.io);
+                let Some(_pci) = self.acquire() else { return Err("PCI bus lock busy".into()) };
+                let status = self.send_no_lock(&self.messages.rsmu, self.messages.rsmu_transfer_table, &mut args(&[]));
+                if status == SmuStatus::Ok {
+                    let bytes = self.drv.read_power_table(address, size.max(0) as u32).map_err(|e| e.to_string())?;
+                    return Ok(bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect());
+                }
+                status
+            };
+            let passing = matches!(status, SmuStatus::RejectedPrerequisite | SmuStatus::RejectedBusy);
+            if !passing || attempt == TRANSFER_ATTEMPTS {
+                return Err(format!("the SMU did not fill the table ({})", Self::describe(status)));
+            }
+            attempt += 1;
+            native::sleep_ms(2);
+        }
+    }
+
+    /// Has the module refresh the table (TransferTableToDram) and reads it; one page per call. On
+    /// Linux the driver does it.
     pub fn refresh_table(&self) -> bool {
+        let direct = {
+            let s = lock(&self.state);
+            s.through_driver.then_some((s.table_address, s.table_size))
+        };
+        if let Some((address, size)) = direct {
+            let read = self.refresh_through_driver(address, size).and_then(|floats| {
+                if floats.iter().all(|&f| f == 0.0) { Err("table reads as all zeros".into()) } else { Ok(floats) }
+            });
+            let mut s = lock(&self.state);
+            return match read {
+                Ok(floats) => {
+                    s.last_table_error = None;
+                    s.table = Some(floats);
+                    true
+                }
+                Err(error) => {
+                    s.last_table_error = Some(error);
+                    false
+                }
+            };
+        }
         let (pawn, table_size) = {
             let mut s = lock(&self.state);
             let Some(pawn) = s.pawn.clone() else {
-                s.last_table_error = Some("PawnIO not attached".into());
+                // Linux has said why already.
+                s.last_table_error.get_or_insert_with(|| "PawnIO not attached".into());
                 return false;
             };
             if s.table_size == 0 {
@@ -1309,7 +1405,7 @@ impl AmdSmu {
     ) -> LayoutCheck {
         {
             let s = lock(&self.state);
-            if s.layout.is_none() || s.pawn.is_none() || s.untrusted.contains(field) {
+            if s.layout.is_none() || !(s.pawn.is_some() || s.through_driver) || s.untrusted.contains(field) {
                 return LayoutCheck::Unchecked;
             }
         }
@@ -1343,7 +1439,7 @@ impl AmdSmu {
 /// What the power table showed after a limit write.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LayoutCheck {
-    /// Nothing to check: no layout, no PawnIO, no table, or the field already distrusted.
+    /// Nothing to check: no layout, nothing that reads the table, no table, or the field already distrusted.
     Unchecked,
     /// The float took the written value.
     Followed,
@@ -1396,6 +1492,8 @@ pub(crate) mod fake {
         pub fail_reads: bool,
         pub errors: u32,
         pub last_error: Option<String>,
+        /// What the driver reads as the power table.
+        pub power_table: Option<Vec<u8>>,
     }
 
     pub struct FakeSmn {
@@ -1503,6 +1601,10 @@ pub(crate) mod fake {
                 _ => return false,
             }
             true
+        }
+        fn read_power_table(&self, _address: u64, size: u32) -> anyhow::Result<Vec<u8>> {
+            let table = lock(&self.state).power_table.clone();
+            table.map(|t| t[..size as usize].to_vec()).ok_or_else(|| anyhow::anyhow!("no table here"))
         }
         fn as_any(&self) -> &dyn Any {
             self
@@ -1833,6 +1935,81 @@ mod tests {
         );
         assert!(!smu.refresh_table());
         assert_eq!(smu.last_table_error().as_deref(), Some("PawnIO not attached"));
+    }
+
+    #[test]
+    fn a_driver_that_reads_the_table_needs_no_module() {
+        let (drv, smu) = smu_with(
+            SmuMessageSet::ZEN5,
+            Box::new(|_, msg, a| {
+                match msg {
+                    0x5 => a[0] = 0x0062_0105,
+                    0x4 => (a[0], a[1]) = (0x3EE8_0000, 0x8),
+                    _ => {}
+                }
+                OK
+            }),
+        );
+        smu.locate_table().unwrap();
+        // Refused, as the kernel does without iomem=relaxed: the reason is passed on, and nothing reads.
+        assert!(smu.attach_driver_reader().unwrap_err().starts_with("no table here"));
+        assert!(!smu.table_readable());
+
+        let floats: Vec<f32> = (0..0x724 / 4).map(|i| i as f32).collect();
+        lock(&drv.state).power_table = Some(floats.iter().flat_map(|f| f.to_le_bytes()).collect());
+        smu.attach_driver_reader().unwrap();
+        assert!(smu.table_readable());
+        assert!(smu.refresh_table(), "{:?}", smu.last_table_error());
+        assert_eq!(drv.sent().last(), Some(&("RSMU".to_string(), 0x3, args(&[]))), "the SMU fills it first");
+        assert_eq!((smu.ppt_limit(), smu.tdc_limit(), smu.edc_limit()), (Some(2.0), Some(8.0), Some(63.0)));
+
+        lock(&drv.state).power_table = Some(vec![0; 0x724]);
+        assert!(!smu.refresh_table());
+        assert_eq!(smu.last_table_error().as_deref(), Some("table reads as all zeros"));
+    }
+
+    /// A 9850X3D answers 0xFD to a transfer for up to 6 ms after a limit was written. That once left the
+    /// table from before the write in place, and the row showing the old limit as the one in force.
+    #[test]
+    fn a_transfer_refused_right_after_a_write_is_asked_again() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let refusals = Arc::new(AtomicU32::new(0));
+        let left = refusals.clone();
+        let (drv, smu) = smu_with(
+            SmuMessageSet::ZEN5,
+            Box::new(move |_, msg, a| {
+                match msg {
+                    0x5 => a[0] = 0x0062_0105,
+                    0x4 => (a[0], a[1]) = (0x3EE8_0000, 0x8),
+                    0x3 if left.load(Ordering::SeqCst) > 0 => {
+                        left.fetch_sub(1, Ordering::SeqCst);
+                        return 0xFD;
+                    }
+                    _ => {}
+                }
+                OK
+            }),
+        );
+        let table = |tdc: f32| {
+            let floats = (0..0x724 / 4).map(|i| if i == 8 { tdc } else { 1.0 });
+            Some(floats.flat_map(f32::to_le_bytes).collect::<Vec<u8>>())
+        };
+        lock(&drv.state).power_table = table(110.0);
+        smu.locate_table().unwrap();
+        smu.attach_driver_reader().unwrap();
+        assert!(smu.refresh_table());
+        assert_eq!(smu.tdc_limit(), Some(110.0));
+
+        lock(&drv.state).power_table = table(120.0);
+        refusals.store(3, Ordering::SeqCst);
+        assert!(smu.refresh_table(), "{:?}", smu.last_table_error());
+        assert_eq!(smu.tdc_limit(), Some(120.0));
+
+        // The check after a write works without PawnIO too, and a lasting refusal is an error, not a hang.
+        assert_eq!(smu.verify_layout("tdc", &|| smu.tdc_limit(), Some(110.0), 120.0), LayoutCheck::Followed);
+        refusals.store(u32::MAX, Ordering::SeqCst);
+        assert!(!smu.refresh_table());
+        assert!(smu.last_table_error().unwrap().contains("prerequisite"), "{:?}", smu.last_table_error());
     }
 
     #[test]

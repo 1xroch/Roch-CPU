@@ -268,6 +268,16 @@ impl OcMailbox {
     /// An adaptive target (the voltage the BIOS asks for at the turbo ratios) stays as well: it was
     /// zeroed here once, which dropped it for good, since Reset puts back only the offset.
     pub fn set_offset(&self, domain: i32, offset_volts: f64) -> Result<()> {
+        self.change_offset(domain, offset_volts, false)
+    }
+
+    /// Puts the offset back that the domain had in `start`. A BIOS can set one beside a fixed voltage,
+    /// so there it is no new offset and goes back in override mode too.
+    pub fn restore_offset(&self, domain: i32, start: &VfDomainSettings) -> Result<()> {
+        self.change_offset(domain, start.offset_volts, start.override_mode)
+    }
+
+    fn change_offset(&self, domain: i32, offset_volts: f64, beside_override: bool) -> Result<()> {
         let _g = lock(&TRANSACTION);
         let mut s = self.read_domain_locked(domain)?;
         let held = Self::encode(&s);
@@ -276,9 +286,9 @@ impl OcMailbox {
         if Self::encode(&s) == held {
             return Ok(());
         }
-        if s.override_mode && offset_volts != 0.0 {
+        if s.override_mode && offset_volts != 0.0 && !beside_override {
             bail!(
-                "Domain {domain} is in override mode ({:.3} V); an offset would switch it to adaptive voltage. Change the voltage target instead, or set the target to 0 (Auto) first.",
+                "Domain {domain} is held at a fixed {:.3} V, which takes no new offset. Change the voltage target instead.",
                 s.target_volts
             );
         }
@@ -297,6 +307,17 @@ impl OcMailbox {
             s.target_volts = volts;
         }
         self.write_domain_locked(domain, &s)
+    }
+
+    /// Puts the target and the mode back that the domain had in `start`, and leaves the offset as it is
+    /// now. An adaptive domain can hold a target of its own, which `set_override(domain, 0.0)` drops.
+    pub fn restore_target(&self, domain: i32, start: &VfDomainSettings) -> Result<()> {
+        let _g = lock(&TRANSACTION);
+        let now = self.read_domain_locked(domain)?;
+        self.write_domain_locked(
+            domain,
+            &VfDomainSettings { target_volts: start.target_volts, override_mode: start.override_mode, ..now },
+        )
     }
 
     /// A fixed voltage that is exactly `volts`: the domain's adaptive offset is cleared with it,
@@ -492,6 +513,23 @@ mod tests {
         mb.set_offset(0, bios.offset_volts).unwrap();
         assert!(mb.set_offset(0, 0.05).is_err());
         assert_eq!(mb.read_domain(0).unwrap(), bios);
+    }
+
+    #[test]
+    fn a_reset_puts_the_bios_target_and_offset_back() {
+        let mb = OcMailbox::new(FakeDriver::new(), 0);
+        let adaptive = VfDomainSettings { max_ratio: 46, target_volts: 1.25, override_mode: false, offset_volts: -51.0 / 1024.0 };
+        mb.write_domain(0, &adaptive).unwrap();
+        mb.set_override(0, 1.3).unwrap();
+        mb.restore_target(0, &adaptive).unwrap();
+        assert_eq!(mb.read_domain(0).unwrap(), adaptive);
+
+        let fixed = VfDomainSettings { max_ratio: 30, target_volts: 1.125, override_mode: true, offset_volts: 102.0 / 1024.0 };
+        mb.write_domain(0, &fixed).unwrap();
+        mb.set_offset(0, 0.0).unwrap();
+        mb.restore_offset(0, &fixed).unwrap();
+        assert_eq!(mb.read_domain(0).unwrap(), fixed);
+        assert!(mb.restore_offset(0, &adaptive).is_err(), "an offset the BIOS had without an override");
     }
 
     #[test]

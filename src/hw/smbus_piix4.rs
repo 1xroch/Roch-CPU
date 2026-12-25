@@ -19,7 +19,7 @@ use anyhow::Result;
 
 use super::native::lock;
 use super::smbus_i801::SmbusGlobalMutex;
-use super::{KernelDriver, Smbus};
+use super::{BusHold, KernelDriver, Smbus};
 
 const BUS: u8 = 0;
 const DEVICE: u8 = 0x14;
@@ -126,11 +126,15 @@ impl SmbusPiix4 {
     /// One transaction. The controller latches its status bits; they are written back to clear them.
     /// A driver I/O error ends it as a failed transfer (`None`).
     fn transaction(&self, address: u8, command: u8, protocol: u8, read: bool, data: u16) -> Option<u16> {
-        let _g = lock(&self.lock);
+        // Before `lock`: a thread keeping the bus for several transfers already has it, and would
+        // otherwise wait here for one that is waiting for it.
         if !self.acquire() {
             return None;
         }
-        let r = self.transaction_core(address, command, protocol, read, data);
+        let r = {
+            let _g = lock(&self.lock);
+            self.transaction_core(address, command, protocol, read, data)
+        };
         self.release();
         r.unwrap_or(None)
     }
@@ -198,6 +202,10 @@ impl Smbus for SmbusPiix4 {
 
     fn read_word(&self, address: u8, command: u8) -> Option<u16> {
         self.transaction(address, command, PROTO_WORD_DATA, true, 0)
+    }
+
+    fn exclusive(&self) -> Option<BusHold<'_>> {
+        BusHold::take(self.global_mutex.as_ref(), 500)
     }
 
     fn as_any(&self) -> &dyn Any {

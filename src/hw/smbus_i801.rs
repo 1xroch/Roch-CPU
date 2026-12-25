@@ -18,7 +18,7 @@ use windows_sys::Win32::System::Threading::{
 #[cfg(windows)]
 use super::native::{OwnedHandle, wide};
 use super::native::{self, lock};
-use super::{KernelDriver, Smbus};
+use super::{BusHold, KernelDriver, Smbus};
 
 /// The named mutex HWiNFO, LibreHardwareMonitor and ZenStates take around SMBus transactions
 /// (the .NET build's `new Mutex(false, @"Global\Access_SMBUS.HTP.Method")`).
@@ -33,6 +33,11 @@ pub(crate) struct SmbusGlobalMutex(native::NamedMutex);
 impl SmbusGlobalMutex {
     pub(crate) fn create() -> Option<SmbusGlobalMutex> {
         native::NamedMutex::create(Some(r"Global\Access_SMBUS.HTP.Method")).ok().map(SmbusGlobalMutex)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn named(name: &str) -> SmbusGlobalMutex {
+        SmbusGlobalMutex(native::NamedMutex::create(Some(name)).unwrap())
     }
 
     pub(crate) fn wait(&self, timeout_ms: u32) -> bool {
@@ -196,10 +201,12 @@ impl SmbusI801 {
 
     /// One transaction. A driver I/O error ends it as a failed transfer (`None`).
     fn transaction(&self, address: u8, command: u8, protocol: u8, read: bool, data: u16) -> Option<u16> {
-        let _g = lock(&self.lock);
+        // Before `lock`: a thread keeping the bus for several transfers already has it, and would
+        // otherwise wait here for one that is waiting for it.
         if !self.acquire() {
             return None;
         }
+        let guard = lock(&self.lock);
         // Reading HST_STS claims INUSE_STS. Nothing is claimed when that read itself fails, so
         // nothing is handed back then: the write would release another agent's claim.
         let r = match self.inp(HST_STS) {
@@ -214,6 +221,7 @@ impl SmbusI801 {
             }
             Err(e) => Err(e),
         };
+        drop(guard);
         self.release();
         r.ok().flatten()
     }
@@ -291,13 +299,15 @@ impl SmbusI801 {
     /// Runs a recovery step under the same bus lock a transfer takes: a KILL or a soft reset under
     /// another tool's transaction would cut it off part way (a PMIC write among them).
     fn with_bus(&self, step: impl FnOnce() -> Result<String>) -> Result<String> {
-        let _g = lock(&self.lock);
         if !self.acquire() {
             bail!(
                 "another tool holds the SMBus lock (Global\\Access_SMBUS.HTP.Method); close it and try again"
             );
         }
-        let r = step();
+        let r = {
+            let _g = lock(&self.lock);
+            step()
+        };
         self.release();
         r
     }
@@ -372,6 +382,10 @@ impl Smbus for SmbusI801 {
 
     fn read_word(&self, address: u8, command: u8) -> Option<u16> {
         self.transaction(address, command, PROTO_WORD_DATA, true, 0)
+    }
+
+    fn exclusive(&self) -> Option<BusHold<'_>> {
+        BusHold::take(self.global_mutex.as_ref(), 500)
     }
 
     fn as_any(&self) -> &dyn Any {

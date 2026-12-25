@@ -1053,6 +1053,14 @@ impl MainWindow {
             return;
         }
         self.apply_bclk_reading();
+        // No row to re-read: this is for the poll thread to see whether the way to the hardware is
+        // still there, which with the live line off nothing else would ask.
+        if let Some(poll_tx) = &self.poll_tx
+            && !self.bclk_busy.swap(true, Ordering::SeqCst)
+            && poll_tx.send(PollReq::Slow(Vec::new())).is_err()
+        {
+            self.bclk_busy.store(false, Ordering::SeqCst);
+        }
     }
 
     // ------------------------------------------------------------------ apply
@@ -1444,6 +1452,15 @@ impl MainWindow {
         // Hide the allowed range/step hint and its layout space; validation still uses
         // the exact same capability intersection and PMIC grids before staging/Apply.
         SharedProjection { text, enabled, tone, label: None, box_tip: Some(text::SHARED_BOX_TIP.into()) }
+    }
+
+    /// What the last Apply or staging said of the modules a shared editor writes, a failure first.
+    fn shared_result(&self, rail: &str) -> Option<RowLabel> {
+        let id = self.rail_source(rail)?;
+        let group = self.link.as_ref()?.get_group(&self.settings, &id)?;
+        let results: Vec<&RowLabel> =
+            group.members.iter().filter(|m| self.row_results.contains_key(&m.id)).filter_map(|m| self.labels.get(&m.id)).collect();
+        results.iter().find(|l| l.tone == Tone::Danger).or(results.first()).map(|l| (*l).clone())
     }
 
     fn stage_shared_memory_draft(&mut self, rail: &str) -> bool {
@@ -2086,6 +2103,13 @@ impl MainWindow {
             response.on_hover_text(t.as_str());
         }
         theme::paint_text(ui, pos2(x + 180.0 + 84.0 + 4.0, rect.min.y + 5.0), Align2::LEFT_TOP, "V", theme::base(), theme::text(), None);
+        if let Some(result) = self.shared_result(rail) {
+            let result_rect = Rect::from_min_max(pos2(x + 180.0 + 84.0 + 40.0 + 8.0, rect.min.y), pos2(rect.max.x - 8.0, rect.max.y));
+            theme::paint_truncated(ui, result_rect, true, &result.text, theme::base(), result.tone.color());
+            if let Some(tip) = &result.tip {
+                ui.interact(result_rect, Id::unique(("shared-result", rail)), Sense::hover()).on_hover_text(tip.as_str());
+            }
+        }
         if let Some((label, tone, tip)) = &projection.label {
             let r = theme::wrapped_label(ui, label, theme::base(), tone.color(), 420.0, Margin { left: 6, right: 0, top: 0, bottom: 2 });
             if let Some(t) = tip {

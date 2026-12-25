@@ -145,7 +145,9 @@ impl Ctx {
         if ok {
             *at = Some(Instant::now());
         }
-        ok || smu.table().is_some()
+        // The last table stands in for one that could not be read, but not for one from before a write
+        // (which clears `at`): that would show the old limit as the one in force.
+        ok || (at.is_some() && smu.table().is_some())
     }
 }
 
@@ -1058,15 +1060,14 @@ impl HardwareModel {
                 // Rows are built once, at start-up, so this is what the BIOS left. Restoring a
                 // domain the BIOS had in override mode to Auto instead (the .NET behaviour) drops
                 // e.g. a fixed 1.189 V SA to adaptive voltage - which hard-froze the Z790 MPOWER
-                // with overclocked DDR5. Put back the start-up override; Auto only if it was Auto.
+                // with overclocked DDR5. Put back the start-up target and mode; Auto only if it was Auto.
                 let startup_domain = domain_cached(domain);
-                let startup_override = startup_domain.as_ref().filter(|d| d.override_mode).map(|d| d.target_volts);
                 let msi_startup = core_voltage.as_ref().and_then(|reg| reg.verified_baseline()).and_then(|b| b.target_volts());
                 let rt_startup = richtek_core.as_ref().map(|rt| rt.verified_baseline());
                 s.restore_default = Some(Arc::new(move || match (&dcv, &drt, domain == OcMailbox::DOMAIN_CORE) {
                     (Some(reg), _, true) => match msi_startup {
                         Some(v) => write_msi_core_override(reg, dc.mailbox(), v),
-                        None => clear_msi_core_override(reg, dc.mailbox()),
+                        None => clear_msi_core_override(reg, dc.mailbox(), startup_domain.as_ref()),
                     },
                     (_, Some(rt), true) => restore_msi_richtek_core_default(
                         rt,
@@ -1078,25 +1079,28 @@ impl HardwareModel {
                         Some(state) => dc.mailbox().write_domain(domain, state),
                         None => bail!("the start-up voltage state was not read"),
                     },
-                    _ => dc.mailbox().set_override(domain, startup_override.unwrap_or(0.0)),
+                    _ => match &startup_domain {
+                        Some(state) => dc.mailbox().restore_target(domain, state),
+                        None => dc.mailbox().set_override(domain, 0.0),
+                    },
                 }));
             }
             s.note = Some(restriction.clone().unwrap_or_else(|| {
                 if hedt {
                     format!("Fixed voltage through Intel OC mailbox domain {domain}. The regulator for it is inside the CPU, so it works on any X299 board{}. It replaces any offset. Enter 0 to put back the start-up setting.", if domain == OcMailbox::DOMAIN_CORE { "; the VID on the live line follows it" } else { "" })
                 } else if domain == OcMailbox::DOMAIN_CORE && core_voltage.is_some() {
-                    "CPU-core override written to both the MSI board regulator and Intel OC mailbox, in the same order as MSI Dragon Power. Both targets are read back; a failure rolls the regulator back. Enter 0 to return to adaptive mode.".into()
+                    "CPU-core override written to both the MSI board regulator and Intel OC mailbox, in the same order as MSI Dragon Power. Both targets are read back; a failure rolls the regulator back. Enter 0 to put back the start-up setting.".into()
                 } else if domain == OcMailbox::DOMAIN_CORE && richtek_core.is_some() {
                     "CPU-core fixed VID written to both the MSI Richtek RT3628AE regulator (5 mV steps) and Intel OC mailbox. Both targets are read back and measured Vcore is checked; a failure rolls back. Enter 0 to restore the start-up voltage.".into()
                 } else if domain == OcMailbox::DOMAIN_ECORE {
                     // MSI Dragon Power 1.0.0.25 reads this same domain (mailbox 0x80000510) and,
                     // when the target field is 0, displays a hard-coded 1.050 V (0x19A28 in its
                     // 1/100 mV units). That number is not read from the CPU, so it is not shown here.
-                    "Programmed E-core L2 target through Intel OC mailbox domain 5. Auto means the CPU holds no target (MSI Dragon Power shows a built-in 1.050 V default in that case). Entering a value selects override mode; enter 0 to return to adaptive mode.".into()
+                    "Programmed E-core L2 target through Intel OC mailbox domain 5. Auto means the CPU holds no target (MSI Dragon Power shows a built-in 1.050 V default in that case). Entering a value selects override mode; enter 0 to put back the start-up setting.".into()
                 } else if domain == OcMailbox::DOMAIN_RING {
                     "Programmed ring override through Intel OC mailbox domain 2. Auto means no explicit target. Live VID is shown separately and is not measured Vcore.".into()
                 } else {
-                    format!("Programmed voltage target for domain {domain} through the Intel OC mailbox. Entering a value selects override mode; the board's load-line still affects the measured rail. Enter 0 to return to adaptive mode.")
+                    format!("Programmed voltage target for domain {domain} through the Intel OC mailbox. Entering a value selects override mode; the board's load-line still affects the measured rail. Enter 0 to put back the start-up setting.")
                 }
             }));
             s.available = mb_ok && row_available;
@@ -1113,9 +1117,9 @@ impl HardwareModel {
                 o.write = Some(Arc::new(move |v| wc.mailbox().set_offset(domain, v / 1000.0)));
                 // The step is finer than the whole millivolts the row shows, so the start-up value is
                 // put back as it was read, not as it was displayed.
-                let startup_offset = domain_cached(domain).map(|d| d.offset_volts);
-                o.restore_default = Some(Arc::new(move || match startup_offset {
-                    Some(volts) => c.mailbox().set_offset(domain, volts),
+                let startup_domain = domain_cached(domain);
+                o.restore_default = Some(Arc::new(move || match &startup_domain {
+                    Some(state) => c.mailbox().restore_offset(domain, state),
                     None => bail!("the start-up voltage offset was not read"),
                 }));
             }
@@ -1428,12 +1432,14 @@ impl HardwareModel {
 
         // ---------------- power / current limits ----------------
         let smu_layout_known = amd.smu().table_readable() && amd.smu().layout().is_some();
-        let table_note = if smu_layout_known {
+        let table_note = if smu_layout_known && cfg!(windows) {
             " Read back from the SMU power table through PawnIO."
+        } else if smu_layout_known {
+            " Read back from the SMU power table."
         } else if cfg!(windows) {
             " The SMU has no message that reports the limit in force and, without PawnIO, its power table cannot be read, so the row starts as Auto (whatever the BIOS set) and then shows what was written here."
         } else {
-            " The SMU has no message that reports the limit in force on Linux, so the row starts as Auto (whatever the BIOS set) and then shows what was written here."
+            " The SMU has no message that reports the limit in force, and this kernel does not let its power table be read (see the log), so the row starts as Auto (whatever the BIOS set) and then shows what was written here."
         };
         let stock = self.stock_limits();
         let stock_note = |v: Option<f64>, unit: &str| match v {
@@ -1889,6 +1895,8 @@ impl HardwareModel {
             } else {
                 match (s.read)() {
                     Ok(v) => v,
+                    // As in `refresh_row`: the last figure stands.
+                    Err(_) if self.access_lost() => s.current,
                     Err(e) => {
                         self.emit(&format!("{}: read failed - {e}", s.name));
                         None

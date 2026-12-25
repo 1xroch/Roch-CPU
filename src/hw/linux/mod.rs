@@ -20,6 +20,7 @@
 //! When neither starts, the window still opens and the Log says why, as on Windows with no driver.
 
 pub mod direct;
+pub mod fch_smbus;
 pub mod helper;
 pub mod protocol;
 pub mod proxy;

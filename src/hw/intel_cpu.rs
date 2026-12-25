@@ -187,6 +187,11 @@ impl IntelCpu {
     pub const MSR_ATOM_TURBO_RATIO_LIMIT_CORES: u32 = 0x651;
 
     pub fn new(driver: Arc<dyn KernelDriver>) -> Result<Self> {
+        let (_, ebx, ecx, edx) = cpuid(0, 0);
+        let vendor: Vec<u8> = [ebx, edx, ecx].iter().flat_map(|word| word.to_le_bytes()).collect();
+        if vendor != b"GenuineIntel" {
+            bail!("Not an Intel CPU ({}).", String::from_utf8_lossy(&vendor));
+        }
         let topology = Self::enumerate_topology()?;
         Self::with_topology(driver, topology)
     }

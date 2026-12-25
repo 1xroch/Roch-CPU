@@ -266,18 +266,30 @@ pub fn run(args: &[String]) -> i32 {
             out!("no SMBus");
             return 1;
         };
-        let addrs: [u8; 7] = [0x44, 0x48, 0x4A, 0x50, 0x52, 0x70, 0x72];
-        let mut out = Vec::new();
-        for a in addrs {
-            for r in 0..=255u8 {
-                out.push(bus.read_byte(a, r).unwrap_or(0xEE));
+        // The fixed seven first, so a file keeps its layout, then the modules found elsewhere (a board
+        // with four slots has its second pair at 0x49/0x51 and 0x4B/0x53).
+        let mut addrs: Vec<u8> = vec![0x44, 0x48, 0x4A, 0x50, 0x52, 0x70, 0x72];
+        for dimm in hw.dimms() {
+            for a in [dimm.pmic_address(), dimm.spd_address()] {
+                if a != 0 && !addrs.contains(&a) {
+                    addrs.push(a);
+                }
             }
+        }
+        let mut out = Vec::new();
+        let mut listed = Vec::new();
+        for &a in &addrs {
+            let values: Vec<Option<u8>> = (0..=255u8).map(|r| bus.read_byte(a, r)).collect();
+            let answered = values.iter().any(Option::is_some);
+            listed.push(format!("0x{a:02X}{}", if answered { "" } else { " (no answer)" }));
+            out.extend(values.iter().map(|v| v.unwrap_or(0xEE)));
         }
         let _ = std::fs::write(args.get(1).map(String::as_str).unwrap_or("smb.bin"), &out);
         let vcore = hw.super_io().and_then(|s| s.read_vcore());
         out!(
-            "dumped {} addresses x 256 regs; Vcore {} V",
+            "dumped {} addresses x 256 regs, in this order: {}; Vcore {} V",
             addrs.len(),
+            listed.join(", "),
             vcore.map(|v| format!("{v:.3}")).unwrap_or_default()
         );
         return 0;
@@ -350,7 +362,8 @@ pub fn run(args: &[String]) -> i32 {
                 return 1;
             }
         };
-        let r: anyhow::Result<()> = (|| {
+        let r: anyhow::Result<bool> = (|| {
+            let mut answered = false;
             for port in [0x2Eu16, 0x4E] {
                 let val = port + 1;
                 let rd = |reg: u8| -> anyhow::Result<u8> {
@@ -361,43 +374,77 @@ pub fn run(args: &[String]) -> i32 {
                     drv.write_io_port_byte(port, reg)?;
                     drv.write_io_port_byte(val, v)
                 };
-                drv.write_io_port_byte(port, 0x87)?;
-                drv.write_io_port_byte(port, 0x87)?;
-                let (id, rev) = (rd(0x20)?, rd(0x21)?);
-                if id == 0xFF || (id == 0 && rev == 0) {
-                    drv.write_io_port_byte(port, 0xAA)?;
-                    continue;
-                }
-                out!("LPC 0x{port:02X}: chip 0x{id:02X}{rev:02X}");
-                for ldn in 0..=0x1Fu8 {
-                    wr(0x07, ldn)?;
-                    let active = rd(0x30)?;
-                    let b0 = ((rd(0x60)? as u16) << 8) | rd(0x61)? as u16;
-                    let b1 = ((rd(0x62)? as u16) << 8) | rd(0x63)? as u16;
-                    if active == 0xFF && b0 == 0xFFFF {
-                        continue;
+                // The keys and the way out `SuperIo` detects each maker's chip with: Nuvoton, then ITE.
+                let last = if port == 0x2E { 0x55 } else { 0xAA };
+                for (keys, ite) in [(&[0x87u8, 0x87][..], false), (&[0x87, 0x01, 0x55, last][..], true)] {
+                    for &key in keys {
+                        drv.write_io_port_byte(port, key)?;
                     }
-                    if active == 0 && b0 == 0 && b1 == 0 {
-                        continue;
+                    let (id, rev) = (rd(0x20)?, rd(0x21)?);
+                    let known = if ite { matches!(id, 0x86 | 0x87) } else { id != 0xFF && (id, rev) != (0, 0) };
+                    if known {
+                        answered = true;
+                        out!("LPC 0x{port:02X}: chip 0x{id:02X}{rev:02X}");
+                        for ldn in 0..=0x1Fu8 {
+                            wr(0x07, ldn)?;
+                            let active = rd(0x30)?;
+                            let b0 = ((rd(0x60)? as u16) << 8) | rd(0x61)? as u16;
+                            let b1 = ((rd(0x62)? as u16) << 8) | rd(0x63)? as u16;
+                            if active == 0xFF && b0 == 0xFFFF {
+                                continue;
+                            }
+                            if active == 0 && b0 == 0 && b1 == 0 {
+                                continue;
+                            }
+                            out!("   LDN 0x{ldn:02X}  active={active:02X}  base0=0x{b0:04X}  base1=0x{b1:04X}");
+                        }
                     }
-                    out!("   LDN 0x{ldn:02X}  active={active:02X}  base0=0x{b0:04X}  base1=0x{b1:04X}");
+                    if ite {
+                        wr(0x02, 0x02)?;
+                    } else {
+                        drv.write_io_port_byte(port, 0xAA)?;
+                    }
+                    if known {
+                        break;
+                    }
                 }
-                drv.write_io_port_byte(port, 0xAA)?;
             }
-            Ok(())
+            Ok(answered)
         })();
         let _ = isa.release();
-        if let Err(e) = r {
-            out!("{e}");
-            return 1;
-        }
-        return 0;
+        return match r {
+            Ok(true) => 0,
+            Ok(false) => {
+                out!("No Super I/O answered at 0x2E or 0x4E.");
+                1
+            }
+            Err(e) => {
+                out!("{e}");
+                1
+            }
+        };
     }
 
     if eq(a0, "--bclk-test") {
         let hw = model_quiet();
-        let (Some(cpu), Some(meter)) = (hw.cpu(), hw.bclk().filter(|b| b.is_available())) else {
-            out!("no CPU / BCLK meter");
+        let Some(meter) = hw.bclk().filter(|b| b.is_available()) else {
+            out!("no BCLK meter");
+            return 1;
+        };
+        // The other two read Intel's registers; Ryzen's TSC ticks at base clock x the P0 ratio.
+        if let Some(amd) = hw.amd() {
+            out!("Measuring BCLK from the TSC, the one way that works on AMD.");
+            out!("  base ratio {}", amd.base_ratio());
+            for _ in 0..3 {
+                match meter.measure_bclk_mhz(amd.base_ratio(), 60) {
+                    Ok(tsc) => out!("  TSC {:>8} MHz", format!("{tsc:.3}")),
+                    Err(e) => out!("  {e}"),
+                }
+            }
+            return 0;
+        }
+        let Some(cpu) = hw.cpu() else {
+            out!("no CPU access");
             return 1;
         };
         out!("Comparing the two ways of measuring BCLK.");
@@ -1603,7 +1650,8 @@ Tuning without the window
   --apply <row> <value> [<row> <value> ...]
                         apply rows through the same path the window uses, in order,
                         in one process (0 restores the value found at start-up, except
-                        where 0 is a value of its own: an offset, a Curve Optimizer count).
+                        where 0 is a value of its own: an offset, a Curve Optimizer count.
+                        A Ryzen's PPT, TDC and EDC go to the CPU's stock limits).
 
 Checking a control that seems to do nothing
   --write-test [file]   write every Intel row a small step, measure the effect (clocks under
@@ -1618,6 +1666,7 @@ Checking a control that seems to do nothing
                         and say plainly whether the board follows the CPU.
   --bclk-test           the three ways of measuring base clock side by side. Only the
                         core-cycle one sees a change; the other two are blind by design.
+                        On AMD, the one that works there.
 
 Base clock (Intel, MSI EC boards)
   --clkgen              read the clock generator's divider and the clock it produces.
@@ -1642,7 +1691,8 @@ Buses and sensors
 AMD
   --smu <rsmu|mp1|hsmp> <0xMSG> [args]   send one raw mailbox message. Research only:
                         it goes straight to the firmware with no checking.
-  --pm-dump [file]      the SMU power table (needs PawnIO).
+  --pm-dump [file]      the SMU power table (needs PawnIO on Windows, and on Linux
+                        what docs/linux.md says about it).
   --smn <0xADDR> [n]    read SMN registers.",
         crate::APP_VERSION
     );

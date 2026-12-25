@@ -93,6 +93,12 @@ pub trait KernelDriver: Send + Sync {
         anyhow::bail!("{} reads no firmware files", self.name())
     }
 
+    /// The SMU's power table, `size` bytes at the physical address the SMU gave. Drivers without a way
+    /// to read it refuse.
+    fn read_power_table(&self, _address: u64, _size: u32) -> anyhow::Result<Vec<u8>> {
+        anyhow::bail!("{} cannot read the SMU power table", self.name())
+    }
+
     /// Runs the core-cycle BCLK measurement where the hardware is, when this driver is a proxy
     /// for another process: the method needs its core busy for the whole window, and a thread
     /// blocked on a pipe halts it. `None`: measure here, in this process.
@@ -144,6 +150,38 @@ pub trait Smbus: Send + Sync {
     fn read_byte(&self, address: u8, command: u8) -> Option<u8>;
     fn write_byte(&self, address: u8, command: u8, value: u8) -> bool;
     fn read_word(&self, address: u8, command: u8) -> Option<u16>;
+    /// Keep other tools off the bus until the result is dropped, for transfers that only mean something
+    /// together: a PMIC's ADC is one converter behind a selector, and another tool selecting its own
+    /// input in between makes this one read that. `None` when another tool did not let go of the bus.
+    fn exclusive(&self) -> Option<BusHold<'_>> {
+        Some(BusHold::nothing())
+    }
     /// Downcasting hook (the Intel PCH controller has recovery calls the AMD one does not).
     fn as_any(&self) -> &dyn Any;
+}
+
+/// The bus held by [`Smbus::exclusive`]; let go when dropped. The holding thread's own transfers go on.
+pub struct BusHold<'a>(Option<&'a smbus_i801::SmbusGlobalMutex>);
+
+impl<'a> BusHold<'a> {
+    /// For a bus with no other user.
+    fn nothing() -> BusHold<'a> {
+        BusHold(None)
+    }
+
+    /// `None` when the mutex stays taken. With no mutex to take, there is nothing to hold.
+    fn take(mutex: Option<&'a smbus_i801::SmbusGlobalMutex>, timeout_ms: u32) -> Option<BusHold<'a>> {
+        match mutex {
+            Some(m) if !m.wait(timeout_ms) => None,
+            mutex => Some(BusHold(mutex)),
+        }
+    }
+}
+
+impl Drop for BusHold<'_> {
+    fn drop(&mut self) {
+        if let Some(mutex) = self.0 {
+            mutex.release();
+        }
+    }
 }

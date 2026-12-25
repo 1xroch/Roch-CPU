@@ -175,7 +175,12 @@ impl KernelDriver for Proxy {
         "Linux kernel interfaces through the pkexec helper".into()
     }
     fn is_open(&self) -> bool {
-        lock(&self.channel).is_some()
+        let mut slot = lock(&self.channel);
+        // A helper that ended by itself is noticed here, without a call having to fail on it first.
+        if slot.as_mut().is_some_and(|channel| matches!(channel.child.try_wait(), Ok(Some(_)))) {
+            *slot = None;
+        }
+        slot.is_some()
     }
     fn last_error(&self) -> Option<String> {
         lock(&self.last_error).clone()
@@ -226,6 +231,9 @@ impl KernelDriver for Proxy {
     fn read_firmware_file(&self, path: &str) -> Result<Vec<u8>> {
         self.call(Request::ReadFirmwareFile { path: path.to_string() })
     }
+    fn read_power_table(&self, address: u64, size: u32) -> Result<Vec<u8>> {
+        self.call(Request::ReadPowerTable { address, size })
+    }
     fn measure_bclk_from_cycles(&self, cpu: i32, sample_ms: i32) -> Option<Result<Option<f64>>> {
         let request = Request::MeasureBclk { cpu: Self::resolve_cpu(cpu), sample_ms: sample_ms.max(0) as u32 };
         Some(self.call(request).map(|v| v.try_into().ok().map(f64::from_le_bytes)))
@@ -246,7 +254,7 @@ mod tests {
         Proxy::attempt(command, "test helper")
     }
 
-    const HELLO: &str = r"printf 'ROCHCPU\n\001\000\000\000'";
+    const HELLO: &str = r"printf 'ROCHCPU\n\002\000\000\000'";
     const READY: &str = r"printf '\001\000\000\000\000'";
 
     #[test]

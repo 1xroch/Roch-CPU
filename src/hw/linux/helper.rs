@@ -71,6 +71,7 @@ fn answer(d: &Direct, request: Request) -> Result<Vec<u8>, String> {
         Request::KernelSmbus { adapter, address, transfer } => {
             d.smbus(adapter, address, transfer).map(|v| v.to_le_bytes().to_vec())
         }
+        Request::ReadPowerTable { address, size } => d.power_table(address, size),
         Request::MeasureBclk { .. } => unreachable!("answered in serve"),
     };
     r.map_err(|e| e.to_string())

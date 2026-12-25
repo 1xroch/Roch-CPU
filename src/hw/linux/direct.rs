@@ -19,7 +19,11 @@
 //! * **SMBus** transfers go through `/dev/i2c-N`, so the kernel adapter's lock serialises them
 //!   with the kernel's own (the `spd5118` driver reads the same DIMMs). Only the DDR5 SPD hubs and
 //!   PMICs can be addressed, and only a PMIC can be written.
+//!   Where the kernel refuses its own driver for AMD's controller, the same transfers are made here:
+//!   see [`fch_smbus`].
 //! * Only **firmware tables** can be read as files.
+//! * **Physical memory** is read-only, and only what the firmware keeps for itself: the SMU's power
+//!   table is there. Memory the kernel uses, and devices, are refused.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -35,6 +39,7 @@ use anyhow::{Result, anyhow, bail};
 use super::super::native::{self, lock};
 use super::super::port_policy::{self, ConfigWrites, PortIo, PortPolicy};
 use super::super::{KernelDriver, KernelSmbus};
+use super::{find_i2c_adapter, fch_smbus};
 
 /// The MSRs Roch CPU writes, and nothing else: the microcode-signature reset, the OC mailbox,
 /// the P-core turbo table, the package power limits, the ring limit, the E-core turbo table, and
@@ -112,13 +117,14 @@ fn claimed_ranges() -> (Vec<RangeInclusive<u16>>, bool) {
     (claimed, amd_fch)
 }
 
-/// The Super I/O configuration ports, straight to the hardware.
+/// The Super I/O configuration ports and the SMBus controller's, straight to the hardware.
 struct RawPorts;
 
 impl PortIo for RawPorts {
     fn inb(&mut self, port: u16) -> u8 {
-        // SAFETY: IOPL is raised on this thread (`open` does so first); only the configuration
-        // pairs at 0x2E/0x4E are reached, by `port_policy::monitor_bases`.
+        // SAFETY: IOPL is raised on this thread by every user of this: `open`, for the configuration
+        // pairs at 0x2E/0x4E that `port_policy::monitor_bases` reads, and `fch_smbus`, for the
+        // controller's own ports.
         unsafe { port_in(port, 1) as u8 }
     }
     fn outb(&mut self, port: u16, value: u8) {
@@ -207,6 +213,38 @@ pub fn pci_write_is_allowed(bus: u8, device: u8, function: u8, offset: u16) -> b
 
 pub fn firmware_file_is_allowed(path: &str) -> bool {
     !path.split('/').any(|part| part == "..") && FIRMWARE_FILE_PREFIXES.iter().any(|prefix| path.starts_with(prefix))
+}
+
+/// More than any known power table takes.
+const POWER_TABLE_MAX: u32 = 0x2000;
+
+/// Whether `size` bytes at `address` lie in one range the firmware kept from the kernel, going by
+/// `/proc/iomem`: "Reserved", or the "RAM buffer" the kernel makes of a gap beside its memory. The SMU
+/// is given its table in one of those. A range with anything inside it belongs to a device.
+pub fn power_table_is_allowed(iomem: &str, address: u64, size: u32) -> bool {
+    let Some(end) = address.checked_add(u64::from(size)).map(|end| end - 1) else { return false };
+    if size == 0 || size > POWER_TABLE_MAX || address < 0x10_0000 || !address.is_multiple_of(4) {
+        return false;
+    }
+    // Some of what is reserved up here is devices' registers, where even a read can do something.
+    if address <= 0xFFFF_FFFF && end >= 0xE000_0000 {
+        return false;
+    }
+    let mut inside_reserved = false;
+    for line in iomem.lines() {
+        let Some((range, name)) = line.split_once(" : ") else { continue };
+        let nested = range.starts_with(' ');
+        let Some((first, last)) = range.trim().split_once('-') else { continue };
+        let (Ok(first), Ok(last)) = (u64::from_str_radix(first, 16), u64::from_str_radix(last, 16)) else { continue };
+        if last < address || first > end {
+            continue;
+        }
+        if nested || !matches!(name.trim(), "Reserved" | "RAM buffer") {
+            return false;
+        }
+        inside_reserved |= first <= address && end <= last;
+    }
+    inside_reserved
 }
 
 fn modprobe(module: &str) {
@@ -464,7 +502,69 @@ impl Direct {
         Ok(std::fs::read(path)?)
     }
 
+    /// The SMU's power table, through a read-only mapping of the pages it is in.
+    pub fn power_table(&self, address: u64, size: u32) -> Result<Vec<u8>> {
+        let iomem = std::fs::read_to_string("/proc/iomem")?;
+        if !power_table_is_allowed(&iomem, address, size) {
+            bail!("0x{address:X} is not memory the firmware kept for itself; refused.");
+        }
+        const PAGE: u64 = 4096;
+        let start = address & !(PAGE - 1);
+        let length = ((address + u64::from(size)).next_multiple_of(PAGE) - start) as usize;
+        let memory = File::open("/dev/mem").map_err(|e| anyhow!("/dev/mem: {e}"))?;
+        // SAFETY: a new read-only mapping, at an address the kernel chooses.
+        let mapped = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                length,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                memory.as_raw_fd(),
+                start as libc::off_t,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                bail!(
+                    "this kernel keeps that memory from every program, root included; \
+                     adding iomem=relaxed to the kernel's boot options lets root read it"
+                );
+            }
+            bail!("0x{address:X}: {error}");
+        }
+        let first = mapped as usize + (address - start) as usize;
+        // SAFETY: `size` bytes from `first` are inside the mapping, and `first` is on a dword, which was
+        // checked above. The SMU writes them, so each is read once, volatile, in the dwords it writes.
+        let bytes = (0..size as usize / 4)
+            .flat_map(|i| unsafe { std::ptr::read_volatile((first as *const u32).add(i)) }.to_le_bytes())
+            .collect();
+        // SAFETY: the mapping made above, not used after this.
+        unsafe { libc::munmap(mapped, length) };
+        Ok(bytes)
+    }
+
+    /// One transfer on AMD's controller, when the kernel has no adapter for it. The mutex shared with the
+    /// other tools is the caller's to hold (`SmbusKernel`), which may need it over several of these.
+    fn fch_smbus(&self, address: u8, transfer: KernelSmbus) -> Result<u16> {
+        if !smbus_is_allowed(address, transfer) {
+            bail!("SMBus {transfer:?} at 0x{address:02X} is outside the allowlist; refused.");
+        }
+        if let Some(adapter) = find_i2c_adapter(fch_smbus::KERNEL_ADAPTER_PREFIX) {
+            bail!("The kernel drives this SMBus controller (i2c-{adapter}); refused.");
+        }
+        if self.read_pci(0, 0x14, 0, 0)? != Some(fch_smbus::PCI_ID) {
+            bail!("There is no AMD SMBus controller here.");
+        }
+        ensure_iopl()?;
+        let _g = lock(&self.io);
+        fch_smbus::transfer(&mut RawPorts, address, transfer)
+    }
+
     pub fn smbus(&self, adapter: u32, address: u8, transfer: KernelSmbus) -> Result<u16> {
+        if adapter == fch_smbus::ADAPTER {
+            return self.fch_smbus(address, transfer);
+        }
         let mut files = lock(&self.i2c);
         let (file, adapter_name) = match files.entry(adapter) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -588,6 +688,9 @@ impl KernelDriver for Direct {
     fn read_firmware_file(&self, path: &str) -> Result<Vec<u8>> {
         self.firmware_file(path)
     }
+    fn read_power_table(&self, address: u64, size: u32) -> Result<Vec<u8>> {
+        self.power_table(address, size)
+    }
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -629,6 +732,38 @@ mod tests {
         assert!(!vr_is_allowed("Z790 MPOWER", a, 0x62, KernelSmbus::ReadByte { register: 0x98 }));
         assert!(!vr_is_allowed(b, "SMBus I801 adapter at 0000:80:1f.4", 0x62, KernelSmbus::ReadByte { register: 0x98 }));
         assert!(!vr_is_allowed(b, a, 0x50, KernelSmbus::ReadByte { register: 0 }));
+    }
+
+    #[test]
+    fn only_memory_the_firmware_kept_is_read_as_a_power_table() {
+        let iomem = "00000000-00000fff : Reserved\n\
+                     0b021000-8355cfff : System RAM\n\
+                     87a14000-8da13fff : Reserved\n\
+                     \x20 8d9ea000-8d9edfff : MSFT0101:00\n\
+                     fed80000-fed80fff : Reserved\n\
+                     100000000-83de7ffff : System RAM\n\
+                     83de80000-83eebffff : RAM buffer\n\
+                     83eec0000-85fffffff : Reserved\n\
+                     fed80000-fed8ffff : Reserved\n";
+        // Where a 9850X3D's SMU puts it.
+        assert!(power_table_is_allowed(iomem, 0x8_3EE8_0000, 0x724));
+        assert!(power_table_is_allowed(iomem, 0x87A2_0000, 0x994));
+        for (address, size) in [
+            (0x1_0000_0000, 0x724),         // the kernel's memory
+            (0x8_3DE7_FF00, 0x724),         // half of it in the kernel's memory
+            (0x8D9E_A000, 0x100),           // a device
+            (0x8D9E_9F80, 0x100),           // running into one
+            (0x0, 0x100),                   // the first megabyte
+            (0xFED8_0300, 0x100),           // the chipset's registers
+            (0x9000_0000, 0x100),           // nothing the kernel lists
+            (0x8_3EE8_0002, 0x724),         // not on a dword
+            (0x8_3EE8_0000, 0),
+            (0x8_3EE8_0000, 0x2004),        // larger than any table
+            (u64::MAX - 8, 0x100),
+        ] {
+            assert!(!power_table_is_allowed(iomem, address, size), "0x{address:X}+0x{size:X}");
+        }
+        assert!(!power_table_is_allowed("00000000-00000000 : Reserved\n", 0x8_3EE8_0000, 0x724), "hidden addresses");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 <img src="assets/mark.png" alt="Roch" width="96">
 
-# Roch CPU 1.1.1
+# Roch CPU 1.1.2
 
 CPU and DDR5 memory tuning for Intel LGA1700 (12th–14th Gen), Intel LGA1851 (Core Ultra 200S and 200S Plus), Intel LGA2066 (Core X on X299) and AMD Ryzen, on Windows and Linux: ratios, voltages, power limits and Curve Optimizer in one compact light/dark window. Available controls depend on your hardware and BIOS.
 
@@ -19,6 +19,13 @@ If Windows blocks the driver (Memory Integrity or the vulnerable-driver blocklis
 3. `sudo rochcpu --probe` runs the diagnostics directly.
 
 Needs polkit, and kernel lockdown off (it is usually tied to Secure Boot): lockdown refuses MSR and port access to every program. See [Linux notes](docs/linux.md).
+
+## What's new in 1.1.2
+
+- **Ryzen on Linux:** PPT, TDC, EDC and the temperature limit are read back as they stand, where the kernel allows it ([a boot option](docs/linux.md#ryzen-the-limits-in-force)), and the DDR5 rows work on boards whose firmware keeps the SMBus from the kernel, such as the Gigabyte X870 AORUS TACHYON ICE.
+- **Voltage reset on Intel:** 0 and **Reset to Default** put back the voltage target and offset the BIOS had. An adaptive target used to be dropped, and so did an offset beside a fixed voltage.
+- **DDR5 voltages** are no longer mixed up while another tool, such as Roch Viewer, reads the same module.
+- **Fixes:** on Wayland the window no longer closes when the mouse is unplugged or switched away by a KVM, the Scale slider no longer runs away from the mouse, Intel-only commands say so on a Ryzen, and the window says when its helper has stopped.
 
 ## What's new in 1.1.1
 
@@ -42,15 +49,6 @@ Needs polkit, and kernel lockdown off (it is usually tied to Secure Boot): lockd
 - **Linux: no password at each launch.** `sudo rochcpu setup` installs a root-owned copy at `/usr/local/bin/rochcpu` and a polkit rule that lets you, and only you, start exactly that copy as the helper from your own desktop session. `rochcpu setup --status` says whether it is in place, and `sudo rochcpu setup --undo` removes it.
 - **`--core-offset-probe`** retries putting the original offset back while the CPU answers busy, and says so plainly if it still cannot.
 
-## What's new in 1.0.8
-
-- **Linux:** the same window and rows on Wayland and X11, through the kernel's own interfaces (`/dev/cpu/*/msr`, sysfs, `i2c-dev`) and a `pkexec` helper. No driver to install.
-- **Arrow Lake (Core Ultra 200S / 200S Plus, LGA1851):** ratios, per-core and per-cluster ratios, ring, PL1/PL2, core voltage offset and DDR5 rails, every one write-tested on a 270K Plus.
-- **Board regulators (Z890 AORUS TACHYON ICE, Linux):** VCCSA (NGU, memory controller) and VNNAON (D2D) set through the board's own PMBus regulators, with the regulator's output checked after each write.
-- **`--write-test`:** writes every Intel row a small step, measures the effect, then restores every register exactly and proves it.
-- **Fixed:** the PCH SMBus is found on 800-series boards (bus 0x80); IccMax above 255 A read wrong; "F" Core Ultra parts kept GT rows; the OC mailbox's status codes are Intel's; a busy CPU no longer fails "0 = restore".
-- **Clearer rows:** Power Limit 1/2 fit on one line.
-
 ## Features
 
 - **Intel:** P-core, E-core and ring ratios, per-core and per-E-core-cluster ratios, Core/E-core L2/SA/GT voltage and offset, PL1/PL2 and PL1's time window.
@@ -59,9 +57,9 @@ Needs polkit, and kernel lockdown off (it is usually tied to Secure Boot): lockd
 - **Board regulators:** on the Z890 AORUS TACHYON ICE (Linux), VCCSA and VNNAON through the board's PMBus regulators. Vcore stays the CPU's.
 - **MSI boards:** CPU Core override through the board regulator (including Richtek RT3628AE at EC-I2C `0x42`), base clock (via external EC clock generator or Intel OC mailbox) and CPU VDD2, each measured after every step (Z690/Z790; not yet mapped on Z890).
 - **Live telemetry & customization:** optional CPU temperature, power draw and Vcore bar above the per-core ratios, plus a Settings window for themes, colors, fonts, scale and opacity.
-- **AMD Ryzen:** PPT, TDC, EDC, thermal limit, PBO scalar, FMax and Curve Optimizer (all-core and per-core) through the SMU. Optional [PawnIO](https://pawnio.eu) reads back the limits in force.
+- **AMD Ryzen:** PPT, TDC, EDC, thermal limit, PBO scalar, FMax and Curve Optimizer (all-core and per-core) through the SMU. Optional [PawnIO](https://pawnio.eu) reads back the limits in force (on Linux, [a boot option](docs/linux.md#ryzen-the-limits-in-force) does).
 - **DDR5:** per-DIMM or synced VDD, VDDQ and VPP, calibrated against each PMIC's own ADC and verified after every write.
-- **Safety:** every write is read back, failed writes roll back, and **0** restores the value found at start-up. The Log explains anything rejected or unavailable.
+- **Safety:** every write is read back, failed writes roll back, and **0** restores the value found at start-up (a Ryzen's PPT, TDC and EDC go to the CPU's stock limits). The Log explains anything rejected or unavailable.
 
 A setting the BIOS locks or caps (for example the P-core ratio) cannot be raised from the operating system.
 

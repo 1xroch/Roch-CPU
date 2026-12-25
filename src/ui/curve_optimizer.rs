@@ -215,7 +215,9 @@ impl CurveOptimizerDialog {
         ctx.show_viewport_immediate(ViewportId::from_hash_of(VIEWPORT), builder, |ui, _class| {
             self.theme_sent.sync(ui.ctx());
             self.contents(ui);
-            !ui.input(|i| i.viewport().close_requested())
+            // Escape as well: many Linux desktops draw no title bar to close it by, and the main
+            // window takes no input until it is closed.
+            !ui.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape))
         })
     }
 

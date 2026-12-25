@@ -12,7 +12,7 @@ use std::io::{self, Read, Write};
 
 use super::super::KernelSmbus;
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// What the helper says first: this, then its [`VERSION`], then a response frame saying whether
 /// it could get access.
@@ -35,6 +35,7 @@ pub enum Request {
     /// The core-cycle BCLK measurement, run in the helper on `cpu`. Answers an f64 in MHz, or
     /// nothing when it could not measure.
     MeasureBclk { cpu: u32, sample_ms: u32 },
+    ReadPowerTable { address: u64, size: u32 },
 }
 
 fn bad_data(message: impl Into<String>) -> io::Error {
@@ -102,6 +103,11 @@ impl Request {
                 p.extend_from_slice(&sample_ms.to_le_bytes());
                 9
             }
+            Request::ReadPowerTable { address, size } => {
+                p.extend_from_slice(&address.to_le_bytes());
+                p.extend_from_slice(&size.to_le_bytes());
+                10
+            }
         };
         frame(op, &p)
     }
@@ -139,6 +145,7 @@ impl Request {
                 },
             },
             9 => Request::MeasureBclk { cpu: u32_at(0)?, sample_ms: u32_at(4)? },
+            10 => Request::ReadPowerTable { address: u64_at(0)?, size: u32_at(8)? },
             _ => return Err(bad()),
         })
     }
@@ -204,6 +211,7 @@ mod tests {
             round_trip(Request::KernelSmbus { adapter: 22, address: 0x48, transfer });
         }
         round_trip(Request::MeasureBclk { cpu: 1, sample_ms: 150 });
+        round_trip(Request::ReadPowerTable { address: 0x8_3EE8_0000, size: 0x724 });
     }
 
     #[test]
