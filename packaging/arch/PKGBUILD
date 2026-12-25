@@ -4,7 +4,7 @@
 # It never runs `rochcpu setup`: letting a user change the CPU without a password stays their step.
 
 pkgname=roch-cpu-bin
-pkgver=1.1.1
+pkgver=1.1.2
 pkgrel=1
 pkgdesc='CPU and memory tuning: ratios, voltages, power limits and DDR5 rails for Intel and AMD'
 arch=(x86_64)
@@ -29,7 +29,7 @@ options=(!debug !strip)
 install=roch-cpu.install
 _dir="Roch-CPU-$pkgver-linux-x86_64"
 source=("$_dir.tar.gz::$url/releases/download/v$pkgver/$_dir.tar.gz")
-sha256sums=('75d223345f05edabe06d087f73e0dc909883b5a5e9acaa50f6530410413d8f90')
+sha256sums=('2e9298e20346a6635573a21a4b012417e067f59a6c7c66fe0de7f49ceb061abc')
 
 package() {
   cd "$_dir"
